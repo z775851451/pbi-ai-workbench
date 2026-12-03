@@ -7,17 +7,24 @@ on:
 
 jobs:
   pytest:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.13", "3.15"]
+        include:
+          # python 3.9 is not published for the newest ubuntu runner images
+          - python-version: "3.9"
+            os: ubuntu-22.04
+          - python-version: "3.13"
+            os: ubuntu-latest
+          - python-version: "3.15"
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install optional material parsers
-        run: python -m pip install openpyxl python-docx
+      - name: Install test dependencies
+        run: python -m pip install pytest openpyxl python-docx
       - name: Run test suite
         run: python -m pytest tests/ -q
