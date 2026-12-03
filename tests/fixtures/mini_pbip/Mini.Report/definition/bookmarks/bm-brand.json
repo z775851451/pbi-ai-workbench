@@ -1,0 +1,14 @@
+{
+  "name": "bm-brand",
+  "displayName": "Brand Focus",
+  "query": {
+    "Measure": {
+      "Expression": {
+        "SourceRef": {
+          "Entity": "Sales"
+        }
+      },
+      "Property": "Ghost Measure"
+    }
+  }
+}

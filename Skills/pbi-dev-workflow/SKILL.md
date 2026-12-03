@@ -6,6 +6,16 @@ description: Power BI (PBIP/TMDL/PBIR) 全链路开发工作流。在接收 PBI 
 
 # Power BI 全链路开发工作流 (Workbench + MCP + Report CLI)
 
+> **占位符纪律**：下文命令中的 `<workspace>`、`<ITEM_ID>`、`<关键词>` 等尖括号内容是**占位符**，执行前必须替换为真实值；严禁把尖括号或空引号原样贴进终端。
+
+## 0. 修改前基线（Stage 3 断链对比的前提）
+在首次编辑报表**之前**，把当时的扫描结果存为基线：
+```bash
+python pbi_workbench.py refresh "<workspace>"
+cp "<workspace>/index/powerbi/inventory.json" "<workspace>/index/powerbi/inventory.baseline.json"
+```
+后续所有断链对比都以这份基线为准。
+
 ## 1. 工具边界（严格遵守）
 - **PBI AI Workbench (`pbi_workbench.py`)**：只读材料检索、PBIP 跨层血缘/断链检查、任务契约 (`spec.json` / `decisions.json`) 管理、高精度 CSV 对账 (`reconcile`)。**严禁**用它修改真实 PBIP 文件。
 - **Power BI Authoring MCP**：语义模型表、列、关系、DAX 度量值编辑及 DAX 查询验证。
@@ -44,6 +54,9 @@ description: Power BI (PBIP/TMDL/PBIR) 全链路开发工作流。在接收 PBI 
    - **警告检查**：重点查看 `Limits & Material Warnings` 中是否有未解析的 PDF/PPTX 或报错文件；若有，必须告知用户人工补充或转换格式。
    - **影响面检查**：查看 `Static PBIP matches` 中的 `used_by_visuals`，确认要修改的字段被哪些页面和视觉对象引用。
 4. 将明确的口径、过滤条件、目标视觉对象和验收标准写入 `spec.json`；未决问题记入 `decisions.json` 的 `pending`，待用户确认后移入 `confirmed`。
+5. 固化契约后校验格式（退出码 0 = 合法，1 = 有错，错误清单在输出 `files.*.errors`）：
+   `python pbi_workbench.py validate "<workspace>" <ITEM_ID>`
+   `status` 合法值：`draft` / `confirmed` / `in_progress` / `delivered` / `cancelled`；`model_changes[].action` 合法值：`add` / `modify` / `remove`。
 
 ### Stage 2：语义模型开发与模型级对账
 1. 通过 **Power BI Authoring MCP** 修改模型（表、列、关系、DAX 度量值）。
@@ -56,7 +69,12 @@ description: Power BI (PBIP/TMDL/PBIR) 全链路开发工作流。在接收 PBI 
 ### Stage 3：报表视觉编辑与跨层校验
 1. 通过 **Report Author CLI** 定点修改 PBIR（只改目标属性，不破坏已有字段绑定与格式）。
 2. 运行结构校验：`powerbi-report-author validate`。
-3. 再次运行 `python pbi_workbench.py refresh "<workspace>"`，检查输出中的 `project_warnings` 和 `inventory.json -> broken_references`，**确保 PBIR 到 TMDL 无新增断链**。
+3. 确定性断链对比（代替肉眼 diff）：先完整刷新，再与基线对比——
+   `python pbi_workbench.py refresh "<workspace>"`
+   `python pbi_workbench.py diff-inventory "<workspace>"`
+   - 退出码 `0`：无新增断链（`no_new_breaks == true`）；`resolved` 列出的是本次修复掉的旧断链。
+   - 退出码 `1`：存在**新增断链**，`added` 数组列出具体字段与出处，必须修复后重跑直到 `0`。
+   - 首次使用且无基线时，命令会报错提示先复制 `inventory.json` 为 `inventory.baseline.json`（见「修改前基线」）。
 
 ### Stage 4：渲染核验与诚实交付
 1. 提示用户在 Power BI Desktop 中重载 `.pbip` 并检查实际视觉渲染（遮挡、空值、交互联动）。

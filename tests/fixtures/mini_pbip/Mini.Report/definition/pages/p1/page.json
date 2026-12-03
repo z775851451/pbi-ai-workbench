@@ -1,0 +1,57 @@
+{
+  "name": "p1-guid",
+  "displayName": "Sales Overview",
+  "filterConfig": {
+    "filters": [
+      {
+        "name": "f-month",
+        "object": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "Sales"
+              }
+            },
+            "Property": "Month"
+          }
+        }
+      },
+      {
+        "name": "f-year",
+        "object": {
+          "HierarchyLevel": {
+            "Expression": {
+              "Hierarchy": {
+                "Expression": {
+                  "SourceRef": {
+                    "Entity": "DateTable"
+                  }
+                },
+                "Hierarchy": "Calendar"
+              }
+            },
+            "Level": "Year"
+          }
+        }
+      },
+      {
+        "name": "f-bad",
+        "object": {
+          "HierarchyLevel": {
+            "Expression": {
+              "Hierarchy": {
+                "Expression": {
+                  "SourceRef": {
+                    "Entity": "DateTable"
+                  }
+                },
+                "Hierarchy": "Calendar"
+              }
+            },
+            "Level": "BadLevel"
+          }
+        }
+      }
+    ]
+  }
+}

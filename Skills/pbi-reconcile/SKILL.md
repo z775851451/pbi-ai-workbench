@@ -8,6 +8,8 @@ description: Power BI 数据核对与对账专精技能。在需要通过 Author
 
 本技能用于配合 `pbi_workbench.py reconcile` 完成**模型层（DAX）**与**报表层（Visual Export）**的确定性数据核对，严禁 AI 用肉眼估算或自行编写临时脚本替代对账。
 
+> **占位符纪律**：命令中的 `<workspace>`、`<ITEM_ID>`、`<维度列>`、`<actual.csv>` 等尖括号内容是**占位符**，执行前必须替换为真实值；严禁把尖括号或空引号原样贴进终端。
+
 ## 1. 准备 `actual.csv` 的两条路径
 
 ### 路径 A：模型层对账（推荐，Stage 2 必做）

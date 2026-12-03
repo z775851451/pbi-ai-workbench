@@ -1,0 +1,10 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/pbip/pbipProperties.json",
+  "artifacts": [
+    {
+      "report": {
+        "path": "Mini.Report"
+      }
+    }
+  ]
+}

@@ -17,7 +17,7 @@ Workbench 生成的是静态检查和辅助证据，不应将其结果当作模�
 
 ### 环境要求
 
-- Python 3.9 或更高版本。此仓库在 Python 3.15 上完成语法和 CLI 帮助验证；其他版本尚未逐一验证。
+- Python 3.9 或更高版本。完整测试套件在 Python 3.9 上验证通过；CI 矩阵覆盖 3.9 / 3.13 / 3.15。
 - 可选材料解析依赖：
 
   ```powershell
@@ -25,6 +25,7 @@ Workbench 生成的是静态检查和辅助证据，不应将其结果当作模�
   ```
 
   缺失依赖时，脚本会在材料处理状态中报告安装提示。Excel 需要 `openpyxl`，Word 需要 `python-docx`。
+- 运行测试（可选）：`python -m pip install pytest`，然后 `python -m pytest tests/ -q`。
 
 ### 推荐布局
 
@@ -44,7 +45,8 @@ Workbench 生成的是静态检查和辅助证据，不应将其结果当作模�
     ├── sources/manifest.json
     ├── index/
     │   ├── materials/                # 材料解析缓存
-    │   └── powerbi/inventory.json    # PBIP 静态扫描结果
+    │   └── powerbi/inventory.json    # PBIP 静态扫描结果（含 scanner_version / generated / python）
+    │   └── powerbi/inventory.baseline.json  # 可选：断链对比基线（diff-inventory 用）
     └── work-items/
         └── REQ-001/
             ├── item.json
@@ -85,7 +87,7 @@ Stage 0 门禁 ──> Stage 1 需求证据与契约 ──> Stage 2 模型修�
 
 ### Stage 3：报表编辑和跨层检查
 
-用 Report Author CLI 定点修改 PBIR 并运行 `validate`；之后完整刷新 Workbench，比较 `inventory.json` 中的 `broken_references`，确认没有新增断链。
+用 Report Author CLI 定点修改 PBIR 并运行 `validate`；之后完整刷新 Workbench，运行 `diff-inventory` 与基线对比，确认没有**新增**断链（首次使用前先把当前 `inventory.json` 复制为 `inventory.baseline.json` 作为基线）。
 
 ### Stage 4：视觉验收
 
@@ -162,11 +164,39 @@ python -X utf8 pbi_workbench.py reconcile "<workspace_dir>" REC-001 "<actual.csv
 | `2` | `not_comparable` 或 CLI 输入错误 | 数据无法比较（如表头缺失、数字无效、主键为空/重复），或命令输入无效 |
 | `3` | `error` | 对账过程中遇到文件或其他 I/O 错误 |
 
+### 契约校验 (`validate`)
+
+```powershell
+python -X utf8 pbi_workbench.py validate "<workspace_dir>" REQ-001
+```
+
+校验工作项的 `spec.json` / `decisions.json` 是否符合内置 Schema（`status` 枚举、`model_changes[].action` 枚举、必填字段与类型）。错误清单在输出 `files.*.errors`；`files.*.warnings` 是提示（如 `delivered` 但 `visual_verified` 未确认），不影响退出码。
+
+| 退出码 | 含义 |
+|---:|---|
+| `0` | 契约合法 |
+| `1` | 存在校验错误 |
+
+### 断链对比 (`diff-inventory`)
+
+```powershell
+python -X utf8 pbi_workbench.py diff-inventory "<workspace_dir>" [--baseline "<other_inventory.json>"]
+```
+
+将当前 `index/powerbi/inventory.json` 与基线对比，输出**新增**（`added`）与**已修复**（`resolved`）的断链。断链按语义身份 `(kind, table, field)` 识别，同一个旧断链挪到别的视觉对象不会误报为新增。基线默认取 `<workspace>/index/powerbi/inventory.baseline.json`；不存在时报错提示先复制一份。
+
+| 退出码 | 含义 |
+|---:|---|
+| `0` | 无新增断链 |
+| `1` | 存在新增断链 |
+
 ## 5. 覆盖范围和限制
 
 ### PBIP 静态扫描
 
 Workbench 从 PBIP 报表引用扫描本地模型 TMDL 声明和关系文件，检查报表、书签、页面筛选器、视觉对象字段引用，以及可识别的 RLS 角色字段引用；支持 `NAMEOF()` 字段参数目标映射，并生成 `broken_references`。这是静态扫描，不等价于 Power BI 引擎验证，也不保证覆盖所有 PBIR/TMDL 表达式形式。
+
+`inventory.json` 记录 `scanner_version`、`generated` 与生成时的 Python 版本；扫描器升级或发现漏报案例（Desktop 验证发现断链但扫描未报）时，优先把样本回填为 `tests/fixtures/` 下的回归用例。
 
 ### 材料格式
 
@@ -180,3 +210,19 @@ Workbench 从 PBIP 报表引用扫描本地模型 TMDL 声明和关系文件，�
 
 - [`Skills/pbi-dev-workflow/SKILL.md`](./Skills/pbi-dev-workflow/SKILL.md)：全链路工作流、工具边界、Desktop 门禁和验收。
 - [`Skills/pbi-reconcile/SKILL.md`](./Skills/pbi-reconcile/SKILL.md)：DAX 导出、CSV 落盘、截断检查和对账结果解读。
+
+## 7. 开发与测试
+
+```bash
+python -m pip install pytest
+python -m pytest tests/ -q
+```
+
+- `tests/fixtures/mini_pbip/`：手工构造的迷你 PBIP（TMDL + PBIR），覆盖健康引用、断链、RLS 角色、字段参数、层级引用等场景，是扫描器的回归样本库。
+- `tests/test_reconcile.py`：对账纯逻辑（容差、总计行、清洗、精度守卫）与端到端运行。
+- `tests/test_inventory.py`：静态扫描的断链检测与误报防护。
+- `tests/test_context.py`：证据检索、词表扩展、refresh 行为。
+- `tests/test_contract_and_diff.py`：契约 Schema 校验与断链基线对比。
+- CI（`.github/workflows/tests.yml`）在 Python 3.9 / 3.13 / 3.15 上运行同一套测试。
+
+修改 `pbi_workbench.py` 后请跑全量测试；给扫描器新增能力或修复漏报时，先在 `tests/fixtures/` 加样本再改代码。

@@ -1,0 +1,20 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/item/rdl/rdl/1.0.0/schema.json",
+  "filterConfig": {
+    "filters": [
+      {
+        "name": "f-region",
+        "object": {
+          "Column": {
+            "Expression": {
+              "SourceRef": {
+                "Entity": "Sales"
+              }
+            },
+            "Property": "Region"
+          }
+        }
+      }
+    ]
+  }
+}

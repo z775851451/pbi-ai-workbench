@@ -1,0 +1,6 @@
+table 'DateTable'
+	column Year
+	column Month
+	hierarchy Calendar
+		level Year
+		level Month

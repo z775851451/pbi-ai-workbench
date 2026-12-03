@@ -1,0 +1,5 @@
+table Sales
+	column Region
+	column Month
+	column Price
+	measure Total = SUMX(Sales, Sales[Price] * Sales[Qty])

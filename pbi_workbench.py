@@ -16,6 +16,7 @@ from html.parser import HTMLParser
 from pathlib import Path
 
 VERSION = 1
+SCANNER_VERSION = 1
 EXTRACTOR = 6
 IMAGES = {".png", ".jpg", ".jpeg", ".webp"}
 NOT_PARSED_EXTENSIONS = {".pdf", ".pptx"}
@@ -730,7 +731,13 @@ def inventory(project, pbip_name):
             )
     if not reports:
         warnings.append("No readable report reference in the selected PBIP.")
-    return {"reports": reports, "warnings": warnings}
+    return {
+        "scanner_version": SCANNER_VERSION,
+        "generated": now(),
+        "python": sys.version.split()[0],
+        "reports": reports,
+        "warnings": warnings,
+    }
 
 def git_status_summary(project):
     git_root = next((p for p in (project, *project.parents) if (p / ".git").exists()), None)
@@ -1009,22 +1016,234 @@ def init(project, materials, workspace, selected):
 def new_item(workspace, item, title):
     config(workspace)
     folder = item_dir(workspace, item)
-    folder.mkdir(exist_ok=False)
+    folder.mkdir(parents=True, exist_ok=False)
     (folder / "checks").mkdir()
     (folder / "runs").mkdir()
     write(folder / "item.json", {
         "id": item, "title": title, "status": "draft", "created": now(),
     })
-    write(folder / "spec.json", {
-        "status": "draft",
-        "model_changes": [],
-        "filters_and_scope": [],
-        "visuals": [],
-        "acceptance_checks": [],
-        "visual_verified": False,
-    })
+    write(folder / "spec.json", dict(SPEC_TEMPLATE))
     write(folder / "decisions.json", {"confirmed": [], "pending": []})
     return {"item": item, "path": str(folder)}
+
+
+# ---------------------------------------------------------------------------
+# Work-item contract schemas (spec.json / decisions.json)
+# ---------------------------------------------------------------------------
+
+CONTRACT_SCHEMA_VERSION = 1
+
+SCHEMAS = {
+    "spec": {
+        "type": "object",
+        "required": ["status", "model_changes", "filters_and_scope", "visuals",
+                     "acceptance_checks", "visual_verified"],
+        "additionalProperties": True,
+        "properties": {
+            "status": {
+                "type": "string",
+                "enum": ["draft", "confirmed", "in_progress", "delivered", "cancelled"],
+            },
+            "model_changes": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "required": ["action"],
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["add", "modify", "remove"],
+                        },
+                        "target": {"type": ["string", "null"]},
+                        "dax": {"type": ["string", "null"]},
+                        "description": {"type": ["string", "null"]},
+                    },
+                },
+            },
+            "filters_and_scope": {"type": "array", "items": {"type": ["string", "object"]}},
+            "visuals": {"type": "array", "items": {"type": ["string", "object"]}},
+            "acceptance_checks": {"type": "array", "items": {"type": ["string", "object"]}},
+            "visual_verified": {"type": "boolean"},
+        },
+    },
+    "decisions": {
+        "type": "object",
+        "required": ["confirmed", "pending"],
+        "additionalProperties": True,
+        "properties": {
+            "confirmed": {"type": "array", "items": {"type": "object"}},
+            "pending": {"type": "array", "items": {"type": "object"}},
+        },
+    },
+}
+
+SPEC_TEMPLATE = {
+    "status": "draft",
+    "model_changes": [],
+    "filters_and_scope": [],
+    "visuals": [],
+    "acceptance_checks": [],
+    "visual_verified": False,
+}
+
+
+def check_type(value, spec, where, errors):
+    expected = spec["type"]
+    types = expected if isinstance(expected, list) else [expected]
+    checks = {
+        "object": lambda v: isinstance(v, dict),
+        "array": lambda v: isinstance(v, list),
+        "string": lambda v: isinstance(v, str),
+        "boolean": lambda v: isinstance(v, bool),
+        "number": lambda v: isinstance(v, (int, float)) and not isinstance(v, bool),
+        "null": lambda v: v is None,
+    }
+    if not any(checks[t](value) for t in types if t in checks):
+        errors.append(f"{where}: expected type {'/'.join(types)}, got {type(value).__name__}")
+        return False
+    return True
+
+
+def validate_against_schema(data, schema, where, errors):
+    if not check_type(data, schema, where, errors):
+        return
+    if schema.get("enum") and data not in schema["enum"]:
+        allowed = ", ".join(schema["enum"])
+        errors.append(f"{where}: must be one of [{allowed}], got {data!r}")
+    for key, sub in (schema.get("properties") or {}).items():
+        if key not in data:
+            if key in schema.get("required", []):
+                errors.append(f"{where}: missing required field '{key}'")
+            continue
+        validate_against_schema(data[key], sub, f"{where}.{key}", errors)
+
+
+def _validate_array_items(data, schema, where, errors):
+    for index, element in enumerate(data):
+        validate_against_schema(element, schema.get("items", {}),
+                                f"{where}[{index}]", errors)
+
+
+def validate_contract(data, kind):
+    """Validate a contract document against its schema. Returns a list of errors."""
+    errors = []
+    schema = SCHEMAS[kind]
+    validate_against_schema(data, schema, kind, errors)
+    # array item validation needs list-aware traversal; walk explicitly
+    def walk(node, schema_node, where):
+        if not isinstance(node, dict):
+            return
+        for key, sub in (schema_node.get("properties") or {}).items():
+            child = node.get(key)
+            if child is None:
+                continue
+            if sub.get("type") == "array" and isinstance(child, list) and "items" in sub:
+                _validate_array_items(child, sub, f"{where}.{key}", errors)
+            elif sub.get("type") == "object" and isinstance(child, dict):
+                walk(child, sub, f"{where}.{key}")
+    if isinstance(data, dict):
+        walk(data, schema, kind)
+    return errors
+
+
+def validate_item(workspace, item):
+    """Validate spec.json and decisions.json for a work item. Returns a report dict."""
+    config(workspace)
+    folder = item_dir(workspace, item)
+    item_file = folder / "item.json"
+    if not item_file.is_file():
+        raise ValueError(f"Work item not found: {item}")
+    meta = read_json(item_file)
+    report = {"item": item, "title": meta.get("title"), "status": meta.get("status"),
+              "schema_version": CONTRACT_SCHEMA_VERSION, "files": {}, "ok": True}
+    for kind, filename in (("spec", "spec.json"), ("decisions", "decisions.json")):
+        path = folder / filename
+        entry = {"file": filename, "exists": path.is_file(), "errors": [], "warnings": []}
+        if path.is_file():
+            try:
+                data = read_json(path)
+            except (ValueError, json.JSONDecodeError) as exc:
+                entry["errors"].append(f"JSON parse error: {exc}")
+            else:
+                entry["errors"] = validate_contract(data, kind)
+                if kind == "spec":
+                    status = data.get("status")
+                    if status == "delivered" and data.get("visual_verified") is not True:
+                        entry["warnings"].append(
+                            "status is 'delivered' but visual_verified is false; "
+                            "mark visual verification before final delivery."
+                        )
+                    if status in {"confirmed", "in_progress", "delivered"} \
+                            and not data.get("acceptance_checks"):
+                        entry["warnings"].append(
+                            f"status is '{status}' but acceptance_checks is empty."
+                        )
+        else:
+            entry["errors"].append("File not found.")
+        entry["ok"] = not entry["errors"]
+        report["files"][filename] = entry
+        if not entry["ok"]:
+            report["ok"] = False
+    return report
+
+
+def diff_inventory(old, new):
+    """Compare two inventory.json contents; return only NEW broken references in `new`.
+
+    Broken refs are keyed by semantic identity (kind, table, field): the same
+    pre-existing break moving between visuals/pages must not raise a false alarm.
+    Provenance (page/visual/file) is kept on the entries for human review; the
+    full per-visual detail remains in inventory.json.
+    """
+    def normalize(model):
+        out = {}
+        for report in (model or {}).get("reports", []):
+            for ref in report.get("broken_references", []):
+                key = (ref.get("kind", ""), ref.get("table", ""), ref.get("field", ""))
+                if key not in out:
+                    out[key] = {
+                        "kind": ref.get("kind", ""),
+                        "table": ref.get("table", ""),
+                        "field": ref.get("field", ""),
+                        "page": ref.get("page", ""),
+                        "visual_id": ref.get("visual_id", ""),
+                        "file": ref.get("file", ""),
+                    }
+        return out
+
+    old_map, new_map = normalize(old), normalize(new)
+    added = sorted(new_map.keys() - old_map.keys())
+    resolved = sorted(old_map.keys() - new_map.keys())
+    return {
+        "old_count": len(old_map),
+        "new_count": len(new_map),
+        "added": [new_map[key] for key in added],
+        "resolved": [old_map[key] for key in resolved],
+        "no_new_breaks": not added,
+    }
+
+
+def run_diff_inventory(workspace, baseline_path=None):
+    """Compare current inventory.json against a baseline file (default: previous)."""
+    cfg = config(workspace)
+    current_path = workspace / "index" / "powerbi" / "inventory.json"
+    if not current_path.is_file():
+        raise ValueError("No inventory.json found. Run refresh first.")
+    current = read_json(current_path)
+    if baseline_path is None:
+        baseline_path = workspace / "index" / "powerbi" / "inventory.baseline.json"
+    if not Path(baseline_path).is_file():
+        raise ValueError(
+            f"Baseline inventory not found: {baseline_path}. "
+            "Copy a known-good inventory.json to inventory.baseline.json first, "
+            "or pass an explicit baseline path."
+        )
+    baseline = read_json(Path(baseline_path))
+    result = diff_inventory(baseline, current)
+    result["baseline"] = str(Path(baseline_path))
+    result["current"] = str(current_path)
+    result["project"] = cfg.get("project")
+    return result
 
 def load_glossary_terms(workspace, folder, base_words, extra_glossary=None):
     expanded = set(base_words)
@@ -1507,7 +1726,7 @@ def main():
     )
     command.add_argument("--pbip")
 
-    for name in ("refresh", "new", "context", "reconcile"):
+    for name in ("refresh", "new", "context", "reconcile", "validate", "diff-inventory"):
         command = commands.add_parser(name)
         command.add_argument("workspace", type=path)
         if name == "refresh":
@@ -1515,10 +1734,16 @@ def main():
                 "--status", action="store_true",
                 help="Read-only check for changed materials, Git status, and Desktop state.",
             )
-        if name != "refresh":
+        if name in ("new", "context", "reconcile", "validate"):
             command.add_argument("item")
         if name == "new":
             command.add_argument("title")
+        if name == "diff-inventory":
+            command.add_argument(
+                "--baseline", type=path, default=None,
+                help="Baseline inventory.json path "
+                     "(default: <workspace>/index/powerbi/inventory.baseline.json).",
+            )
         if name == "context":
             command.add_argument("terms", nargs="+")
             command.add_argument(
@@ -1559,6 +1784,10 @@ def main():
                 args.workspace, args.item, args.terms,
                 extra_glossary=args.glossary,
             )
+        elif args.command == "validate":
+            result = validate_item(args.workspace, args.item)
+        elif args.command == "diff-inventory":
+            result = run_diff_inventory(args.workspace, baseline_path=args.baseline)
         else:
             result = reconcile(
                 args.workspace, args.item, args.actual, args.baseline,
@@ -1585,6 +1814,10 @@ def main():
             return {
                 "pass": 0, "fail": 1, "not_comparable": 2, "error": 3,
             }[result["summary"]["status"]]
+        if args.command == "validate":
+            return 0 if result["ok"] else 1
+        if args.command == "diff-inventory":
+            return 0 if result["no_new_breaks"] else 1
         return 0
     except (OSError, ValueError, InvalidOperation) as exc:
         print(f"Error: {exc}", file=sys.stderr)

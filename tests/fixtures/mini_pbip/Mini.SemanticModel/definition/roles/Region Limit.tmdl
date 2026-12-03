@@ -1,0 +1,4 @@
+role 'Region Limit'
+	modelPermission: read
+	tablePermission
+		Sales[Region] = "East"

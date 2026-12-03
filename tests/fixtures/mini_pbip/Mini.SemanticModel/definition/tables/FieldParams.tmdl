@@ -1,0 +1,10 @@
+table 'Field Params'
+	column 'Pick Fields' =
+		{
+			("Region", NAMEOF('Sales'[Region]), 0),
+			("Month", NAMEOF('Sales'[Month]), 1)
+		}
+	column 'Bad Picks' =
+		{
+			("NonExist", NAMEOF('Sales'[NonExist]), 0)
+		}

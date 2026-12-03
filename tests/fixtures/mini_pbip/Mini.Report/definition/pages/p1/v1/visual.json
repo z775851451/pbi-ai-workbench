@@ -1,0 +1,72 @@
+{
+  "name": "v1-guid",
+  "position": {
+    "x": 0,
+    "y": 0,
+    "width": 300,
+    "height": 200
+  },
+  "visual": {
+    "visualType": "clusteredColumnChart",
+    "query": {
+      "queryState": {
+        "Values": {
+          "projections": [
+            {
+              "queryRef": "Sales.Total",
+              "object": {
+                "Measure": {
+                  "Expression": {
+                    "SourceRef": {
+                      "Entity": "Sales"
+                    }
+                  },
+                  "Property": "Total"
+                }
+              }
+            },
+            {
+              "queryRef": "Sales.MissingColumn",
+              "object": {
+                "Column": {
+                  "Expression": {
+                    "SourceRef": {
+                      "Entity": "Sales"
+                    }
+                  },
+                  "Property": "MissingColumn"
+                }
+              }
+            },
+            {
+              "queryRef": "FieldParams.PickFields",
+              "object": {
+                "Column": {
+                  "Expression": {
+                    "SourceRef": {
+                      "Entity": "Field Params"
+                    }
+                  },
+                  "Property": "Pick Fields"
+                }
+              }
+            },
+            {
+              "queryRef": "FieldParams.BadPicks",
+              "object": {
+                "Column": {
+                  "Expression": {
+                    "SourceRef": {
+                      "Entity": "Field Params"
+                    }
+                  },
+                  "Property": "Bad Picks"
+                }
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}
