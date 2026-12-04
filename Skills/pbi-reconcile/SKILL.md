@@ -1,7 +1,7 @@
 
 ---
 name: pbi-reconcile
-description: Power BI 数据核对与对账专精技能。在需要通过 Authoring MCP 导出 DAX 数据、对比 Power BI 视觉对象导出 CSV 与业务源表、或排查指标差异时使用。
+description: Power BI 数据核对与对账专精技能。当指标数值对不上、需要导出 DAX/模型数据、对比报表导出 CSV 与业务源表、排查度量值差异时必须使用；严禁用肉眼估算或临时脚本代替对账。
 ---
 
 # Power BI 高精度数据对账流程 (MCP + Workbench reconcile)

@@ -1,7 +1,7 @@
 
 ---
 name: pbi-dev-workflow
-description: Power BI (PBIP/TMDL/PBIR) 全链路开发工作流。在接收 PBI 需求、修改语义模型或度量值、调整报表页面与视觉对象、或进行数据核对时使用此技能。
+description: Power BI 项目任务的强制入口工作流（PBIP/TMDL/PBIR）。凡涉及 Power BI、看板、报表、语义模型、度量值/指标、DAX、口径、数据对不上/核对、报表页面或视觉对象修改的任务，开工前必须先加载本技能并按 Stage 0 门禁执行；工作目录含 .pbip 时同样强制。
 ---
 
 # Power BI 全链路开发工作流 (Workbench + MCP + Report CLI)
