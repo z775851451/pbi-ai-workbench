@@ -193,7 +193,7 @@ def test_run_task_reuses_existing_workspace(tmp_path):
     workspace = tmp_path / "workspace"
     for folder in (project, materials):
         folder.mkdir()
-    fixture = Path("/Users/yuanbo/dev/pbi-ai-workbench/tests/fixtures/mini_pbip")
+    fixture = Path(__file__).resolve().parent / "fixtures" / "mini_pbip"
     shutil.copytree(fixture / "Mini.Report", project / "Mini.Report")
     shutil.copytree(fixture / "Mini.SemanticModel", project / "Mini.SemanticModel")
     (project / "Mini.pbip").write_text(json.dumps({
