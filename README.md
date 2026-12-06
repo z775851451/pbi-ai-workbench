@@ -117,6 +117,39 @@ python -X utf8 pbi_workbench.py refresh "<workspace_dir>"
 
 第一条只读检查材料变更、Git 状态和 Desktop 状态提示；第二条更新材料和 PBIP 索引。
 
+### 进度显示 (`--progress`)
+
+`run/init/refresh/new/context/reconcile/validate/diff-inventory` 支持 `--progress auto|on|off`（默认 `auto`）：
+
+- `auto`：终端交互运行（TTY）时弹出右上角浮窗（阶段树 + 进度条 + 计数 + 耗时）；stdout 被重定向（脚本/CI/Agent 调用）时改为 stderr 单行进度输出，stdout 保持纯 JSON。
+- `on` / `off`：强制开窗 / 关闭全部进度输出；无 TTY 时仍降级为 stderr 进度行。
+
+macOS 上浮窗由独立进程 `pbi_capsule.py` 渲染：CLI 发完事件即退出，浮窗继续驻留，可拖动、点击展开详情、Esc 关闭、⌘C 复制摘要。浮窗默认**手动关闭**，不再自动退出，以便查看总耗时；如需自动关闭，设置 `PBI_CAPSULE_AUTOCLOSE=<秒>`（默认 `0`）。Title 取工作项 `item.json` 的 `id + title`。耗时在任务结束时冻结，人工核验阶段显示琥珀色 ◌ 而不是绿色 ✓。窗口需要 PyObjC，缺失时降级为 stderr 行，不影响命令本身。
+
+### 编排运行 (`run`)
+
+`run` 串联 `init → refresh → MCP → reconcile → 视觉核验`，失败时按轮次重试，每轮模型变更和 CSV 由调用方提供：
+
+```bash
+python -X utf8 pbi_workbench.py run "<project_dir>" "<materials_dir>" "<workspace_dir>" REC-001 "口径对齐" \
+  --actual actual.csv --baseline baseline.csv --key 月份 --metric GMV --tolerance 0.01 \
+  --scope "2026Q1 全渠道含税口径" \
+  --mcp-changes changes.json --round-inputs round-inputs.json
+```
+
+`changes.json` 形如 `{"1": [{"action": "modify", "target": "..."}], "2": [...]}`；
+`round-inputs.json` 形如 `{"2": "/path/to/actual-round2.csv"}`。
+MCP 变更是调用方登记的声明，**不代表工具已实测模型**；视觉核验需要人工在 Desktop 完成。生命周期事件实时落盘在 `work-items/<ITEM_ID>/task-events.json`（`phase_progress` 仅在结束写入）。若该目录存在 `plan.json`，CLI 会读取其中的工作项/门类/度量值计划并向浮窗推送计划与步骤事件；MCP 变更会按目标名称映射到计划中的度量值叶子。工作区已存在时 `run` 复用并 `refresh`，不会重复 `init`。
+
+### 浮窗控制与回放 (`capsule`)
+
+```bash
+python -X utf8 pbi_workbench.py capsule check --workspace "<workspace_dir>" --item REC-001
+python -X utf8 pbi_workbench.py capsule --replay "<workspace_dir>/work-items/REC-001/task-events.json"
+```
+
+第一条让当前浮窗展开/折叠某个阶段（供 Agent 或脚本回连，可用 `--task run` 限定来源命令）；第二条在新浮窗中回放已保存的事件。
+
 ### 创建工作项 (`new`)
 
 ```powershell

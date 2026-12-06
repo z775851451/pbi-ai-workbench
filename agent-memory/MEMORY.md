@@ -10,8 +10,11 @@
 | Agent | 首次参与 | 说明 |
 |---|---|---|
 | default (Hermes) | 2026-12-03 | 测试体系/validate/diff-inventory/CI 建设 |
+| WorkBuddy | 2026-12-06 | 进度浮窗只读审查与改进提案 |
 
 ## 长期约定
 - [2026-12-03] (default) 改 pbi_workbench.py 后必须跑全量 pytest（81 例）；给扫描器加能力先在 tests/fixtures/mini_pbip 加样本
 - [2026-12-03] (default) 断链对比基线=inventory.baseline.json，diff-inventory 按 (kind,table,field) 语义身份判新增
 - [2026-12-03] (default) 推 GitHub 走代理：git -c http.proxy=http://127.0.0.1:7897 push（直连 443 不通）
+- [2026-12-05] (default) 进度显示架构：ProgressBus（set_listener/report）→ 显示层可插拔；窗口模式仅限 TTY，非 TTY 降级 stderr 行；Apple Tk 8.5 禁用 update() 泵（重入死锁）
+- [2026-12-06] (WorkBuddy) 浮窗改为共享纯模型 `pbi_progress_model.py` + 独立 `pbi_capsule.py`（NSPanel，非 Tk）：task_finished 冻结耗时；visual 发 phase_manual 画 ◌，禁止绿 ✓；phases 按 (phase, round) 记历史；非 run 命令由 run_with_progress_window 补 task/phase 终态；CLI `capsule <phase> --workspace/--item` 经控制文件远程展开，`capsule --replay <task-events.json>` 回放。成功默认 30s 自动关闭（PBI_CAPSULE_AUTOCLOSE=0 常驻）。修改后跑全量 pytest（88 例）。

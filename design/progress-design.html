@@ -1,0 +1,457 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PBI Workbench · 任务胶囊设计稿</title>
+<style>
+:root {
+  --bg: #181825; --panel: #262637; --panel-2: #2e2e42;
+  --fg: #cdd6f4; --muted: #a6adc8; --accent: #89b4fa;
+  --ok: #a6e3a1; --err: #f38ba8; --warn: #f9e2af;
+  --trough: #313244; --border: #45475a;
+}
+* { box-sizing: border-box; margin: 0; padding: 0; }
+body {
+  font-family: "PingFang SC", "Menlo", monospace;
+  background: var(--bg); color: var(--fg);
+  display: flex; flex-direction: column; align-items: center;
+  gap: 16px; padding: 28px 20px;
+}
+h1 { font-size: 18px; color: var(--accent); }
+.subtitle { color: var(--muted); font-size: 12px; }
+.demo-controls { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+button {
+  font-family: inherit; font-size: 11px; padding: 5px 12px;
+  border-radius: 6px; border: 1px solid #585b70;
+  background: var(--trough); color: var(--fg); cursor: pointer;
+}
+button.primary { background: var(--accent); border-color: var(--accent); color: #1e1e2e; font-weight: 700; }
+button:hover { filter: brightness(1.1); }
+
+/* 胶囊（收起态，一行） */
+.capsule {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 6px 14px; border-radius: 999px;
+  background: var(--panel); border: 1px solid var(--border);
+  box-shadow: 0 6px 24px rgba(0,0,0,.45);
+  cursor: pointer; user-select: none;
+  font-size: 12px; max-width: 92vw;
+}
+.capsule:hover { border-color: var(--accent); }
+.capsule-dot { width: 9px; height: 9px; border-radius: 50%; flex: none; background: var(--accent); }
+.capsule.running .capsule-dot { animation: pulse 1.2s infinite; }
+.capsule.done .capsule-dot { background: var(--ok); }
+.capsule.failed .capsule-dot { background: var(--err); }
+@keyframes pulse { 0%,100% { box-shadow: 0 0 0 0 rgba(137,180,250,.5);} 50% { box-shadow: 0 0 0 5px rgba(137,180,250,0);} }
+.capsule-label { font-weight: 700; white-space: nowrap; }
+.capsule-chips { display: inline-flex; gap: 6px; align-items: center; }
+.chip {
+  font-size: 10px; padding: 1px 7px; border-radius: 999px;
+  background: var(--trough); color: var(--muted); white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.chip.round { background: rgba(249,226,175,.14); color: var(--warn); }
+.chip.fail { background: rgba(243,139,168,.14); color: var(--err); }
+.capsule-chevron { color: var(--muted); font-size: 10px; transition: transform .15s; }
+.capsule.open .capsule-chevron { transform: rotate(180deg); }
+
+/* 弹层 */
+.popover {
+  width: 460px; max-width: 94vw;
+  background: var(--panel); border: 1px solid var(--border);
+  border-radius: 12px; box-shadow: 0 12px 48px rgba(0,0,0,.5);
+  display: none;
+}
+.popover.show { display: block; }
+.popover-head {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 10px 14px; background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+}
+.popover-head .t { font-weight: 700; font-size: 13px; }
+.popover-head .m { color: var(--muted); font-size: 11px; margin-top: 2px; }
+.phases { padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; }
+.phase { border: 1px solid #3d3d55; border-radius: 8px; background: var(--trough); overflow: hidden; }
+.phase.pending { opacity: .55; }
+.phase-row { display: flex; align-items: center; gap: 10px; padding: 8px 10px; cursor: pointer; user-select: none; }
+.phase-row:hover { background: rgba(137,180,250,.08); }
+.chev { width: 12px; text-align: center; color: var(--muted); transition: transform .15s; font-size: 9px; }
+.phase.open .chev { transform: rotate(90deg); }
+.pdot {
+  width: 15px; height: 15px; border-radius: 50%; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 9px; border: 1.5px solid #585b70; color: var(--muted);
+}
+.phase.running .pdot { border-color: var(--accent); color: var(--accent); animation: pulse 1.2s infinite; }
+.phase.done .pdot { background: rgba(166,227,161,.15); border-color: var(--ok); color: var(--ok); }
+.phase.fail .pdot { background: rgba(243,139,168,.15); border-color: var(--err); color: var(--err); }
+.phase-name { flex: 1; font-size: 12px; }
+.phase.done .phase-name { color: var(--ok); }
+.phase.running .phase-name { color: var(--accent); }
+.phase.fail .phase-name { color: var(--err); }
+.phase-round-tag { font-size: 10px; color: var(--warn); margin-left: 6px; }
+.phase-time { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.phase-detail { max-height: 0; transition: max-height .2s ease; overflow: hidden; border-top: 1px dashed var(--border); }
+.phase.open .phase-detail { max-height: 300px; }
+.phase-detail-inner { padding: 8px 12px 10px 37px; font-size: 11px; color: var(--muted); }
+.kv { display: flex; justify-content: space-between; gap: 12px; padding: 3px 0; }
+.kv b { color: var(--fg); font-weight: 600; text-align: right; }
+.dtable { width: 100%; border-collapse: collapse; margin-top: 6px; font-size: 10.5px; }
+.dtable th { text-align: left; color: var(--muted); font-weight: 600; padding: 3px 6px; border-bottom: 1px solid var(--border); }
+.dtable td { padding: 3px 6px; border-bottom: 1px dashed #3d3d55; color: var(--fg); font-variant-numeric: tabular-nums; }
+.dtable td.num { text-align: right; font-variant-numeric: tabular-nums; }
+.dtable tr:last-child td { border-bottom: none; }
+.dtable .gap-ok { color: var(--ok); }
+.dtable .gap-bad { color: var(--err); font-weight: 700; }
+.tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.tag { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: rgba(137,180,250,.12); color: var(--accent); }
+.tag.warn { background: rgba(249,226,175,.12); color: var(--warn); }
+.tag.err { background: rgba(243,139,168,.12); color: var(--err); }
+.tag.ok { background: rgba(166,227,161,.12); color: var(--ok); }
+.overall { padding: 10px 14px; border-top: 1px solid var(--border); background: var(--panel-2); }
+.overall-row { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); margin-bottom: 6px; }
+.overall-bar { height: 6px; border-radius: 3px; background: var(--trough); overflow: hidden; }
+.overall-bar > i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--accent), var(--ok)); transition: width .3s; }
+.popover-foot { padding: 8px 14px; border-top: 1px solid var(--border); display: flex; gap: 8px; justify-content: flex-end; }
+.note { max-width: 660px; color: var(--muted); font-size: 12px; line-height: 1.75; }
+.note b { color: var(--fg); }
+.note code { color: var(--accent); font-size: 11px; }
+</style>
+</head>
+<body>
+<h1>PBI Workbench · 任务胶囊（参考 Z Code 形态）</h1>
+<div class="subtitle">一条胶囊看整体 · 5 个宏阶段 · 对数失败自动进下一轮 · 结束定格总用时</div>
+
+<div class="demo-controls">
+  <button class="primary" onclick="play('smooth')">▶ 顺利：一轮完成</button>
+  <button onclick="play('loop')">▶ 对数失败 → 第 2 轮通过</button>
+  <button onclick="play('mcpfail')">▶ MCP 失败（第 2 轮仍失败）</button>
+  <button onclick="reset()">↺ 重置</button>
+</div>
+
+<div class="capsule running" id="capsule" onclick="togglePopover()">
+  <span class="capsule-dot"></span>
+  <span class="capsule-label">PBI 任务 · REQ-001</span>
+  <span class="capsule-chips">
+    <span class="chip" id="c-phase">0/5 阶段</span>
+    <span class="chip round" id="c-round">第 1 轮</span>
+    <span class="chip" id="c-time">0:00</span>
+    <span class="chip fail" id="c-fail" style="display:none">未通过</span>
+  </span>
+  <span class="capsule-chevron">▼</span>
+</div>
+
+<div class="popover" id="popover">
+  <div class="popover-head">
+    <div>
+      <div class="t" id="p-title">PBI 工作流 · REQ-001</div>
+      <div class="m" id="p-sub">2026Q1 GMV 口径对齐 · 工作区 ~/dev/Demo/PBI AI Workbench</div>
+    </div>
+    <div class="chip" id="p-state">运行中</div>
+  </div>
+  <div class="phases" id="phases"></div>
+  <div class="overall">
+    <div class="overall-row"><span>总进度</span><span id="o-time">总用时 0:00</span></div>
+    <div class="overall-bar"><i id="o-fill"></i></div>
+  </div>
+  <div class="popover-foot">
+    <button id="btn-stop" onclick="stopRun()">停止</button>
+    <button id="btn-close" onclick="manualClose()" style="display:none">关闭窗口</button>
+  </div>
+</div>
+
+<div class="note">
+  <b>说明</b>：5 阶段 = init → refresh → MCP 修改 → 对数 → 视觉核验。对数失败自动开下一轮，已完成的阶段不重跑。结束后总用时定格，手动关闭。
+</div>
+
+<script>
+const PHASES = [
+  { key: "init",    name: "① init · 工作区初始化" },
+  { key: "refresh", name: "② refresh · 索引与断链扫描" },
+  { key: "mcp",     name: "③ MCP · Authoring MCP 修改模型" },
+  { key: "check",   name: "④ 对数核验 · Workbench reconcile" },
+  { key: "visual",  name: "⑤ Desktop · 视觉核验" },
+];
+
+const DETAILS = {
+  init: { kv: [
+    { k: "PBIP", v: "Mini.pbip" },
+    { k: "新建目录", v: "sources / index / work-items / releases" },
+    { k: "写入", v: "workspace.json · START_HERE.md" },
+  ] },
+  refresh: { kv: [
+    { k: "TMDL 表", v: "5 · Pages 1（视觉对象 6）" },
+    { k: "材料索引", v: "18 个（新增 2 · 复用 15）" },
+    { k: "断链", v: "4 处（无新增）" },
+  ] },
+  mcp: { kv: [
+    { k: "DAX 结果导出", v: "actual.csv（1240 行）" },
+  ], table: {
+    title: "模型变更（新增 3 · 修改 2）",
+    cols: ["度量值", "操作", "说明"],
+    rows: [
+      ["Sales[NetAmount USD]", "新增", "汇率折算，挂 p1 卡片 2 个"],
+      ["Sales[GMV QTD]", "新增", "季度累计 GMV"],
+      ["Sales[Return Rate]", "新增", "退货率 = 退货额/GMV"],
+      ["Sales[GMV]", "修改", "剔除退款单（口径对齐财务）"],
+      ["Sales[Return Amt]", "修改", "口径补齐空值过滤"],
+    ],
+  } },
+  check: { table: {
+    title: "对数明细（1240 键，超差 1）",
+    cols: ["Region / Month", "基线值", "修改后", "Gap", "判定"],
+    rows: [
+      ["North / Jan", "1,250.00", "1,250.00", "0.00", "对"],
+      ["North / Feb", "980.50", "980.50", "0.00", "对"],
+      ["East / Dec", "3,210.00", "3,084.50", "-125.50", "超差"],
+      ["South / Mar", "766.25", "766.25", "0.00", "对"],
+      ["West / Jun", "1,104.00", "1,104.00", "0.00", "对"],
+    ],
+    foot: "…其余 1,235 键全部为 0.00 · 落盘 runs/RUN-a1b2c3d4/run.json · status=fail → 第 2 轮",
+  } },
+  check2: { table: {
+    title: "对数明细（1240 键，全部通过）",
+    cols: ["Region / Month", "基线值", "修改后", "Gap", "判定"],
+    rows: [
+      ["North / Jan", "1,250.00", "1,250.00", "0.00", "对"],
+      ["East / Dec", "3,210.00", "3,210.00", "0.00", "对"],
+      ["South / Mar", "766.25", "766.25", "0.00", "对"],
+      ["West / Jun", "1,104.00", "1,104.00", "0.00", "对"],
+    ],
+    foot: "…其余 1,236 键 Gap 均为 0.00 · status=pass",
+  } },
+  visual: { kv: [
+    { k: "核验视觉对象", v: "6 / 6（遮挡、空值、联动）" },
+    { k: "spec.json", v: "confirmed → delivered" },
+  ] },
+};
+
+const SCENARIOS = {
+  smooth: [
+    { ev: "phase-start", p: 0 }, { ev: "phase-done", p: 0, dur: 0.6 },
+    { ev: "phase-start", p: 1 }, { ev: "phase-done", p: 1, dur: 1.0 },
+    { ev: "phase-start", p: 2 }, { ev: "phase-done", p: 2, dur: 1.4 },
+    { ev: "phase-start", p: 3 }, { ev: "phase-done", p: 3, dur: 1.0 },
+    { ev: "phase-start", p: 4 }, { ev: "phase-done", p: 4, dur: 0.8 },
+    { ev: "finish", ok: true },
+  ],
+  loop: [
+    { ev: "phase-start", p: 0 }, { ev: "phase-done", p: 0, dur: 0.6 },
+    { ev: "phase-start", p: 1 }, { ev: "phase-done", p: 1, dur: 1.0 },
+    { ev: "phase-start", p: 2, round: 1 }, { ev: "phase-done", p: 2, dur: 1.2 },
+    { ev: "phase-start", p: 3, round: 1 }, { ev: "phase-fail", p: 3, dur: 1.0 },
+    { ev: "round", n: 2 },
+    { ev: "phase-start", p: 2, round: 2, redo: true }, { ev: "phase-done", p: 2, dur: 0.9 },
+    { ev: "phase-start", p: 3, round: 2 }, { ev: "phase-done", p: 3, dur: 1.0 },
+    { ev: "phase-start", p: 4 }, { ev: "phase-done", p: 4, dur: 0.8 },
+    { ev: "finish", ok: true },
+  ],
+  mcpfail: [
+    { ev: "phase-start", p: 0 }, { ev: "phase-done", p: 0, dur: 0.6 },
+    { ev: "phase-start", p: 1 }, { ev: "phase-done", p: 1, dur: 1.0 },
+    { ev: "phase-start", p: 2, round: 1 }, { ev: "phase-fail", p: 2, dur: 1.2, failMsg: "MCP 连接中断" },
+    { ev: "round", n: 2 },
+    { ev: "phase-start", p: 2, round: 2, redo: true }, { ev: "phase-fail", p: 2, dur: 1.0, failMsg: "MCP 连接中断（重试 1 次）" },
+    { ev: "finish", ok: false },
+  ],
+};
+
+let queue = [], startedAt = 0, finished = true, tick = null;
+let phaseState = [], round = 1, doneCount = 0, capsuleOk = false;
+
+const $ = (id) => document.getElementById(id);
+
+function buildPhases() {
+  const box = $("phases");
+  box.innerHTML = "";
+  phaseState = PHASES.map((p) => ({ ...p, state: "pending", dur: null, round: null, failMsg: null, detailKey: null }));
+  PHASES.forEach((p, i) => {
+    const div = document.createElement("div");
+    div.className = "phase pending"; div.id = "ph-" + i;
+    div.innerHTML =
+      '<div class="phase-row" onclick="this.parentElement.classList.toggle(\'open\')">' +
+        '<span class="chev">▶</span>' +
+        '<span class="pdot" id="pd-' + i + '">·</span>' +
+        '<span class="phase-name" id="pn-' + i + '">' + p.name + '</span>' +
+        '<span class="phase-time" id="pt-' + i + '">—</span>' +
+      '</div>' +
+      '<div class="phase-detail"><div class="phase-detail-inner" id="pdetail-' + i + '"></div></div>';
+    box.appendChild(div);
+  });
+}
+
+function fmt(sec) { return Math.floor(sec / 60) + ":" + String(Math.floor(sec % 60)).padStart(2, "0"); }
+
+function renderDetail(i) {
+  const s = phaseState[i];
+  const d = s.detailKey && DETAILS[s.detailKey] ? DETAILS[s.detailKey] : null;
+  let html = "";
+  if (d && d.kv) html += d.kv.map(function (r) { return '<div class="kv"><span>' + r.k + '</span><b>' + r.v + '</b></div>'; }).join("");
+  if (d && d.table) {
+    const t = d.table;
+    html += '<div class="kv" style="margin-top:6px"><span>' + t.title + '</span></div>';
+    html += '<table class="dtable"><thead><tr>' + t.cols.map(function (c) { return '<th>' + c + '</th>'; }).join("") + '</tr></thead><tbody>';
+    html += t.rows.map(function (row) {
+      const gap = row[row.length - 2];
+      const verdict = row[row.length - 1];
+      const gapCls = parseFloat(gap) === 0 ? "gap-ok" : "gap-bad";
+      const cells = row.map(function (c, idx) {
+        if (idx === row.length - 2) return '<td class="num ' + gapCls + '">' + c + '</td>';
+        if (idx === row.length - 1) return '<td class="num ' + gapCls + '">' + c + '</td>';
+        return '<td>' + c + '</td>';
+      }).join("");
+      return '<tr>' + cells + '</tr>';
+    }).join("");
+    html += '</tbody></table>';
+    if (t.foot) html += '<div class="kv" style="color:var(--muted);font-size:10px"><span>' + t.foot + '</span></div>';
+  }
+  if (s.state === "pending") {
+    html = '<div class="kv"><span>状态</span><b>待开始</b></div>';
+  }
+  if (s.failMsg) {
+    html += '<div class="tags"><span class="tag err">✕ ' + s.failMsg + '</span></div>';
+  } else if (s.state === "done") {
+    const tags = {
+      init: ["workspace.json", "START_HERE.md"],
+      refresh: ["inventory.json", "manifest.json"],
+      mcp: ["actual.csv"],
+      check: ["run.json", "status=pass"],
+      visual: ["visual_verified ✓", "delivered"],
+    }[s.key] || [];
+    html += '<div class="tags">' + tags.map(function (t) { return '<span class="tag ok">✓ ' + t + '</span>'; }).join("") + '</div>';
+  }
+  $("pdetail-" + i).innerHTML = html;
+}
+
+function syncCapsule() {
+  const anyFail = phaseState.some(function (p) { return p.state === "fail"; });
+  $("c-phase").textContent = doneCount + "/5 阶段";
+  $("c-round").textContent = "第 " + round + " 轮";
+  $("c-fail").style.display = anyFail ? "" : "none";
+  $("o-fill").style.width = (doneCount / 5 * 100) + "%";
+  let cls = "capsule";
+  if (!finished) cls += " running";
+  else cls += capsuleOk ? " done" : " failed";
+  if ($("popover").classList.contains("show")) cls += " open";
+  $("capsule").className = cls;
+  $("p-state").textContent = finished ? (capsuleOk ? "完成 · 待人工确认" : "失败 · 待人工确认") : "运行中";
+  $("p-state").style.background = finished
+    ? (capsuleOk ? "rgba(166,227,161,.15)" : "rgba(243,139,168,.15)")
+    : "rgba(137,180,250,.15)";
+  $("p-state").style.color = finished ? (capsuleOk ? "var(--ok)" : "var(--err)") : "var(--accent)";
+}
+
+function setPhase(i, state, dur, opts) {
+  opts = opts || {};
+  const s = phaseState[i];
+  const el = $("ph-" + i);
+  const dot = $("pd-" + i);
+  el.classList.remove("pending", "running", "done", "fail");
+  el.classList.add(state);
+  s.state = state;
+  if (state === "running") {
+    s.round = opts.round || round;
+    s.failMsg = null;
+    dot.textContent = "…";
+    let name = PHASES[i].name;
+    if (s.round > 1 || opts.redo) name += '<span class="phase-round-tag">第 ' + s.round + ' 轮' + (opts.redo ? " · 重新进入" : "") + '</span>';
+    $("pn-" + i).innerHTML = name;
+    if (s.key === "check" && s.round > 1) s.detailKey = "check2";
+    else s.detailKey = s.key;
+    el.classList.add("open");
+  } else {
+    s.dur = dur;
+    dot.textContent = state === "fail" ? "✕" : "✓";
+    $("pt-" + i).textContent = dur.toFixed(1) + "s";
+    if (state === "fail") {
+      s.failMsg = opts.failMsg || "失败";
+      s.detailKey = s.key;
+    }
+    if (state === "done") doneCount = phaseState.filter(function (p) { return p.state === "done"; }).length;
+  }
+  renderDetail(i);
+  syncCapsule();
+}
+
+function play(key) {
+  reset();
+  queue = SCENARIOS[key].slice();
+  finished = false; capsuleOk = false;
+  $("popover").classList.add("show");
+  startedAt = performance.now();
+  $("btn-stop").style.display = "";
+  $("btn-close").style.display = "none";
+  tick = setInterval(function () {
+    if (!finished) {
+      const t = fmt((performance.now() - startedAt) / 1000);
+      $("c-time").textContent = t;
+      $("o-time").textContent = "总用时 " + t;
+    }
+  }, 1000);
+  step();
+}
+
+function step() {
+  if (!queue.length) return;
+  const e = queue.shift();
+  if (e.ev === "round") { round = e.n; syncCapsule(); }
+  else if (e.ev === "phase-start") setPhase(e.p, "running", null, { round: e.round, redo: e.redo });
+  else if (e.ev === "phase-done") setPhase(e.p, "done", e.dur);
+  else if (e.ev === "phase-fail") setPhase(e.p, "fail", e.dur, { failMsg: e.failMsg });
+  else if (e.ev === "finish") { finish(e.ok); return; }
+  setTimeout(step, 2200);
+}
+
+function finish(ok) {
+  finished = true; capsuleOk = !!ok;
+  clearInterval(tick);
+  const total = fmt((performance.now() - startedAt) / 1000);
+  $("c-time").textContent = total;
+  $("o-time").textContent = "总用时 " + total + "（已定格）";
+  $("btn-stop").style.display = "none";
+  $("btn-close").style.display = "";
+  syncCapsule();
+}
+
+function stopRun() {
+  queue = [];
+  const cur = phaseState.findIndex(function (p) { return p.state === "running"; });
+  if (cur >= 0) setPhase(cur, "fail", 0.5, { failMsg: "人工停止" });
+  finish(false);
+}
+
+function togglePopover() {
+  $("popover").classList.toggle("show");
+  $("capsule").classList.toggle("open");
+}
+
+function manualClose() { reset(); }
+
+function reset() {
+  clearInterval(tick);
+  finished = true; capsuleOk = false; round = 1; doneCount = 0; queue = [];
+  buildPhases();
+  $("c-phase").textContent = "0/5 阶段";
+  $("c-round").textContent = "第 1 轮";
+  $("c-time").textContent = "0:00";
+  $("c-fail").style.display = "none";
+  $("capsule").className = "capsule";
+  $("p-title").textContent = "PBI 工作流 · 待运行";
+  $("p-state").textContent = "待机";
+  $("p-state").style.background = "var(--trough)";
+  $("p-state").style.color = "var(--muted)";
+  $("o-time").textContent = "总用时 0:00";
+  $("o-fill").style.width = "0%";
+  $("btn-stop").style.display = "";
+  $("btn-close").style.display = "none";
+}
+
+document.addEventListener("keydown", function (e) {
+  if (e.key === "Escape" && finished) manualClose();
+});
+
+reset();
+</script>
+</body>
+</html>

@@ -1,0 +1,775 @@
+"""Shared, UI-free progress model for the PBI Workbench capsule.
+
+Both the CLI and the macOS capsule renderer import this module. It contains
+only plain-Python state, event interpretation and control-file helpers so it
+can be unit-tested without AppKit/a WindowServer.
+"""
+
+import hashlib
+import json
+import os
+import queue
+import re
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+PHASE_LABELS = {
+    "init": "① init · 工作区初始化",
+    "refresh": "② refresh · 索引与断链扫描",
+    "mcp": "③ MCP · Authoring 修改模型",
+    "check": "④ 对数核验 · reconcile",
+    "visual": "⑤ Desktop · 视觉核验",
+}
+PHASE_ORDER = ["init", "refresh", "mcp", "check", "visual"]
+
+ROW_H = 17
+MAX_CHILDREN = 60
+CONTROL_DIR = Path.home() / ".pbi-workbench" / "capsules"
+
+
+def parse_event_time(value):
+    """Event time -> epoch seconds. Returns None for missing/invalid values."""
+    if not value:
+        return None
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        return moment.timestamp()
+    except (ValueError, AttributeError, OverflowError):
+        return None
+
+
+def fmt_duration(seconds):
+    seconds = int(max(0, seconds))
+    return "{}:{:02d}".format(seconds // 60, seconds % 60)
+
+
+def fmt_elapsed(seconds):
+    if seconds is None:
+        return ""
+    return "{:.1f}s".format(seconds)
+
+
+def basename(value):
+    text = str(value).rstrip("/")
+    return os.path.basename(text) or text
+
+
+def merge_detail(old, new):
+    merged = dict(old or {})
+    merged.update(new or {})
+    return merged
+
+
+def init_children(detail):
+    nodes = []
+    for key, label in (
+        ("workspace", "工作区"),
+        ("project", "工程"),
+        ("materials", "素材"),
+        ("item", "Worker Item"),
+    ):
+        value = detail.get(key)
+        if value:
+            nodes.append({"id": key, "label": label, "value": basename(value)})
+    return nodes
+
+
+def refresh_children(detail):
+    counters = detail.get("counters") or {}
+    items = []
+    for key, label in (
+        ("discovered", "素材文件"),
+        ("scanned", "本次扫描"),
+        ("reused", "复用缓存"),
+        ("processed", "新增索引"),
+        ("removed", "已移除"),
+    ):
+        if key in counters:
+            items.append({"id": key, "label": label, "value": str(counters[key])})
+    nodes = []
+    if items:
+        nodes.append({
+            "id": "index", "label": "索引扫描",
+            "value": "{} 项".format(len(items)), "children": items,
+        })
+    breaks = detail.get("broken_references")
+    if breaks is not None:
+        nodes.append({
+            "id": "broken", "label": "断链引用",
+            "value": "{} 处".format(breaks),
+            "tone": "fail" if breaks else "done",
+        })
+    return nodes
+
+
+def mcp_children(detail):
+    changes = detail.get("changes") or []
+    if isinstance(changes, dict):  # malformed payload: dict instead of list
+        changes = [
+            value if isinstance(value, dict) else {"target": str(key)}
+            for key, value in changes.items()
+        ]
+    if not isinstance(changes, list):
+        changes = []
+    actions = {"add": "新增", "modify": "修改", "remove": "删除"}
+    items = []
+    for index, change in enumerate(changes):
+        action = actions.get(change.get("action"), change.get("action", "变更"))
+        node = {
+            "id": "change{}".format(index),
+            "label": "{} · {}".format(action, change.get("target", "")),
+            "tone": {"add": "done", "modify": "run", "remove": "fail"}.get(
+                change.get("action"), "accent"),
+        }
+        note = change.get("description")
+        if note:
+            node["note"] = [str(note)]
+        items.append(node)
+    nodes = []
+    if items:
+        nodes.append({
+            "id": "changes", "label": "模型变更清单",
+            "value": "{} 项".format(len(items)), "children": items,
+        })
+    else:
+        nodes.append({"id": "changes", "label": "模型变更清单", "value": "无变更"})
+    if detail.get("round") is not None:
+        nodes.append({
+            "id": "round", "label": "执行轮次",
+            "value": "第 {} 轮".format(detail["round"]),
+        })
+    return nodes
+
+
+def check_children(detail):
+    nodes = []
+    keys = detail.get("keys") or []
+    if keys:
+        nodes.append({"id": "keys", "label": "键列", "value": "、".join(map(str, keys))})
+    if detail.get("unique_keys_count") is not None:
+        nodes.append({
+            "id": "keys_count", "label": "主键行数",
+            "value": str(detail["unique_keys_count"]),
+        })
+    counts = detail.get("counts") or {}
+    if counts:
+        nodes.append({
+            "id": "verdict", "label": "判定分布",
+            "value": "通过 {} · 超差 {}".format(
+                counts.get("within_tolerance", 0),
+                counts.get("over_tolerance", 0)),
+            "tone": "fail" if counts.get("over_tolerance") else "done",
+        })
+    meta = []
+    if detail.get("scope"):
+        meta.append("口径：" + str(detail["scope"]))
+    if detail.get("tolerance") is not None:
+        meta.append("绝对容差 ±" + str(detail["tolerance"]))
+    if detail.get("rel_tolerance"):
+        meta.append("相对容差 " + str(detail["rel_tolerance"]))
+    if meta:
+        nodes.append({
+            "id": "scope", "label": "核对口径",
+            "value": "{} 项".format(len(meta)), "note": meta,
+        })
+    per_metric = detail.get("per_metric") or {}
+    if per_metric:
+        metric_items = []
+        for metric, stats in per_metric.items():
+            metric_items.append({
+                "id": "metric:" + str(metric), "label": str(metric),
+                "value": "通过 {} · 超差 {}".format(
+                    stats.get("within_tolerance", 0),
+                    stats.get("over_tolerance", 0)),
+                "tone": "fail" if stats.get("over_tolerance") else "done",
+                "note": [
+                    "单边：实际 {} / 基准 {}".format(
+                        stats.get("actual_only", 0), stats.get("baseline_only", 0)),
+                    "净差额 {} · 绝对差额 {}".format(
+                        stats.get("net_gap", "—"), stats.get("absolute_gap", "—")),
+                ],
+            })
+        nodes.append({
+            "id": "per_metric", "label": "分指标判定",
+            "value": "{} 项".format(len(metric_items)), "children": metric_items,
+        })
+    if detail.get("totals_review_required"):
+        warnings = detail.get("warnings") or [
+            "汇总行已剔除，需复核 ignored_totals 样本"]
+        nodes.append({
+            "id": "totals_review", "label": "汇总行已剔除 · 需复核",
+            "value": "!", "tone": "manual", "note": [str(w) for w in warnings],
+        })
+    rows = detail.get("rows") or []
+    if rows:
+        items = []
+        for index, row in enumerate(rows[:MAX_CHILDREN]):
+            verdict = "✓ 对" if row.get("ok") else "✗ 超差"
+            metric = row.get("metric")
+            label = "{}  {}".format(row.get("key", ""), verdict)
+            if metric:
+                label = "{} · {}".format(metric, label)
+            items.append({
+                "id": "gap{}".format(index), "label": label,
+                "value": str(row.get("gap", "")),
+                "tone": "done" if row.get("ok") else "fail",
+                "note": ["基线 {}  →  修改后 {}".format(
+                    row.get("baseline", ""), row.get("actual", ""))],
+            })
+        if len(rows) > MAX_CHILDREN:
+            items.append({
+                "id": "gapmore",
+                "label": "… 其余 {} 行见 comparison.json".format(
+                    len(rows) - MAX_CHILDREN), "tone": "muted",
+            })
+        nodes.append({
+            "id": "gaps", "label": "Gap 明细",
+            "value": "{} 行".format(len(rows)), "children": items,
+        })
+    if detail.get("net_gap") is not None:
+        nodes.append({
+            "id": "net", "label": "净差额 / 绝对差额",
+            "value": "{} / {}".format(
+                detail.get("net_gap"), detail.get("absolute_gap")),
+        })
+    elif len(per_metric) > 1:
+        nodes.append({
+            "id": "net", "label": "净差额 / 绝对差额",
+            "value": "见分指标", "tone": "muted",
+        })
+    for key, label in (("comparison_path", "打开 comparison.json"),
+                       ("run_path", "打开 run.json")):
+        if detail.get(key):
+            nodes.append({
+                "id": key, "label": label, "value": "↗",
+                "tone": "run", "open_path": str(detail[key]),
+            })
+    return nodes
+
+
+def visual_children(detail):
+    note = detail.get("note") or "视觉核验待人工确认"
+    return [{
+        "id": "verify", "label": "视觉核验", "value": "待人工确认",
+        "note": [str(note)], "tone": "manual",
+    }]
+
+
+PHASE_BUILDERS = {
+    "init": init_children,
+    "refresh": refresh_children,
+    "mcp": mcp_children,
+    "check": check_children,
+    "visual": visual_children,
+}
+
+
+class CapsuleModel:
+    """Plain-Python state + rendering data. No PyObjC, no event loop."""
+
+    def __init__(self):
+        self.phases = {}
+        self.phase_order = []
+        self.history = {}
+        self.round = 1
+        self.started_at = time.time()
+        self.finished_at = None
+        self.finished = False
+        self.ok = None
+        self.expanded = set()
+        self.events = queue.Queue()
+        self.task_label = ""
+        self.item_id = ""
+        self.item_title = ""
+        self.plan = None
+        self.work_items = []
+        self.categories = {}
+        self.steps = {}
+        self.step_states = {}
+        self._plan_auto_expanded = False
+        self.dirty = True
+
+    def _step_id(self, step):
+        return str(step.get("id") or step.get("name") or step.get("target") or "")
+
+    def _expand_root(self, category):
+        root = category.get("root")
+        if not root:
+            return
+        work_item_id = category.get("work_item_id")
+        for work_item in self.work_items:
+            if work_item.get("id") == work_item_id and work_item.get("phase"):
+                self.expanded.add("phase:{}/wi:{}/root:{}".format(
+                    work_item.get("phase"), work_item_id, root))
+                return
+
+    def _register_nested(self, work_item):
+        """Register categories/steps nested inside a work_item_planned payload."""
+        work_item_id = work_item.get("id")
+        for category in work_item.get("categories") or []:
+            payload = dict(category)
+            payload["work_item_id"] = work_item_id
+            key = (work_item_id, category.get("id"))
+            self.categories.setdefault(key, payload)
+            self._expand_root(payload)
+            for step in category.get("steps") or []:
+                item = dict(step)
+                item["work_item_id"] = work_item_id
+                item["category_id"] = category.get("id")
+                step_id = self._step_id(item)
+                if step_id:
+                    self.steps.setdefault(step_id, item)
+                    self.step_states.setdefault(step_id, "pending")
+        for step in work_item.get("steps") or []:
+            item = dict(step)
+            item["work_item_id"] = work_item_id
+            step_id = self._step_id(item)
+            if step_id:
+                self.steps.setdefault(step_id, item)
+                self.step_states.setdefault(step_id, "pending")
+
+    def _touch_phase(self, phase):
+        """Register a phase, keeping canonical PHASE_ORDER where known."""
+        if not phase or phase in self.phase_order:
+            return
+        if phase in PHASE_ORDER:
+            rank = PHASE_ORDER.index(phase)
+            for earlier in reversed(PHASE_ORDER[:rank]):
+                if earlier in self.phase_order:
+                    self.phase_order.insert(
+                        self.phase_order.index(earlier) + 1, phase)
+                    return
+            for later in PHASE_ORDER[rank + 1:]:
+                if later in self.phase_order:
+                    self.phase_order.insert(
+                        self.phase_order.index(later), phase)
+                    return
+        self.phase_order.append(phase)
+
+    def _record(self, phase, event, state):
+        if not phase:
+            return
+        round_number = event.get("round", self.round)
+        key = (phase, round_number)
+        entry = self.history.setdefault(
+            key, {"phase": phase, "round": round_number, "state": "pending"})
+        entry["state"] = state
+        if event.get("elapsed_seconds") is not None:
+            entry["elapsed"] = event["elapsed_seconds"]
+        if event.get("reason"):
+            entry["reason"] = event["reason"]
+        if event.get("detail"):
+            entry["detail"] = merge_detail(entry.get("detail"), event["detail"])
+
+    def apply(self, event):
+        kind = event.get("event")
+        phase = event.get("phase")
+        event_time = parse_event_time(event.get("time"))
+        if kind == "task_started":
+            self.started_at = event_time or time.time()
+            self.finished_at = None
+            self.finished = False
+            self.ok = None
+            self.round = 1
+            self.item_id = event.get("item") or ""
+            self.item_title = event.get("title") or ""
+            self.plan = None
+            self.work_items = []
+            self.categories = {}
+            self.steps = {}
+            self.step_states = {}
+            self.task_label = "{} · {}".format(
+                self.item_id, basename(event.get("workspace", "")))
+        elif kind == "goal_planned":
+            self.plan = event.get("goal") or {}
+        elif kind == "work_item_planned":
+            work_item = event.get("work_item") or {}
+            self.work_items.append(work_item)
+            phase = work_item.get("phase")
+            if phase:
+                self._touch_phase(phase)
+                if not self._plan_auto_expanded:
+                    self.expanded.add(phase)
+                    self._plan_auto_expanded = True
+            self._register_nested(work_item)
+        elif kind == "category_planned":
+            category = event.get("category") or {}
+            key = (category.get("work_item_id"), category.get("id"))
+            if key not in self.categories:
+                self.categories.setdefault(key, category)
+                self._expand_root(category)
+        elif kind == "step_planned":
+            step = event.get("step") or {}
+            step_id = self._step_id(step)
+            if step_id:
+                self.steps.setdefault(step_id, step)
+                self.step_states.setdefault(step_id, "pending")
+        elif kind in {"step_started", "step_done", "step_failed", "step_manual"}:
+            step_id = event.get("step_id")
+            if step_id:
+                self.step_states[step_id] = {
+                    "step_started": "running",
+                    "step_done": "done",
+                    "step_failed": "fail",
+                    "step_manual": "manual",
+                }[kind]
+        elif kind == "round_started":
+            self.round = event.get("round", self.round)
+        elif kind in {"phase_started", "phase_done", "phase_failed", "phase_manual"}:
+            self._touch_phase(phase)
+            if kind == "phase_started":
+                self.phases[phase] = {
+                    "state": "running", "detail": event.get("detail")}
+                state = "running"
+                self.expanded.add(phase)
+            else:
+                state = {
+                    "phase_done": "done",
+                    "phase_failed": "fail",
+                    "phase_manual": "manual",
+                }[kind]
+                entry = self.phases.setdefault(phase, {"state": state})
+                entry["state"] = state
+                entry["elapsed"] = event.get("elapsed_seconds")
+                entry["detail"] = merge_detail(
+                    entry.get("detail"), event.get("detail"))
+                if event.get("reason"):
+                    entry["reason"] = event["reason"]
+                if state == "fail":
+                    self.expanded.add(phase)
+                    self.expanded.add("phase:{}/rounds".format(phase))
+            self._record(phase, event, state)
+        elif kind == "task_finished":
+            self.finished = True
+            self.ok = event.get("ok")
+            self.finished_at = event_time or time.time()
+        elif kind == "toggle_phase":
+            self.toggle_phase(event.get("phase"))
+        elif kind == "toggle_node":
+            self.toggle_node(event.get("node"))
+        self.dirty = True
+
+    def toggle_phase(self, phase):
+        if phase in self.expanded:
+            self.expanded.discard(phase)
+        else:
+            self.expanded.add(phase)
+        self.dirty = True
+
+    def toggle_node(self, node_id):
+        if node_id in self.expanded:
+            self.expanded.discard(node_id)
+        else:
+            self.expanded.add(node_id)
+        self.dirty = True
+
+    def total_phases(self):
+        return len(self.phase_order) or len(PHASE_ORDER)
+
+    def task_title(self):
+        if self.item_id and self.item_title:
+            item = self.item_id
+            title = self.item_title
+            if title.startswith(item):
+                return title
+            return "{} · {}".format(item, title)
+        return self.item_id or self.task_label or "pbi-workbench"
+
+    def task_subtitle(self):
+        if self.plan:
+            return "计划已确认 · {} 个门类 · {} 个步骤".format(
+                len(self.categories), len(self.steps))
+        return self.task_label if self.task_label != self.task_title() else ""
+
+    def _category_name(self, step):
+        category_id = step.get("category_id")
+        for category in self.categories.values():
+            if category.get("id") == category_id:
+                return category.get("name") or category.get("title") or category_id
+        return ""
+
+    def current_step_text(self):
+        order = {"running": 0, "pending": 1}
+        candidates = [
+            (order.get(self.step_states.get(step_id), 2), step_id, step)
+            for step_id, step in self.steps.items()
+            if self.step_states.get(step_id) in order
+        ]
+        if not candidates:
+            return ""
+        _rank, step_id, step = sorted(candidates, key=lambda item: item[:2])[0]
+        name = step.get("name") or step.get("target") or step_id
+        category = self._category_name(step)
+        if category:
+            return "待填写：{} · 所属门类：{}".format(name, category)
+        return "下一步：{}".format(name)
+
+    def _step_node(self, step):
+        step_id = self._step_id(step)
+        state = self.step_states.get(step_id, "pending")
+        symbol = {"done": "✓", "running": "◐", "fail": "✗",
+                  "manual": "◌"}.get(state, "○")
+        label = step.get("name") or step.get("target") or step_id
+        notes = []
+        if step.get("description"):
+            notes.append(str(step["description"]))
+        if step.get("source"):
+            notes.append("依据：" + str(step["source"]))
+        return {
+            "id": "step:" + step_id,
+            "label": "{} {}".format(symbol, label),
+            "value": str(step.get("action") or ""),
+            "tone": {"done": "done", "fail": "fail", "running": "run",
+                     "manual": "manual"}.get(state, "pending"),
+            "note": notes,
+        }
+
+    def _plan_nodes_for(self, phase):
+        nodes = []
+        for work_item in self.work_items:
+            if work_item.get("phase") != phase:
+                continue
+            wid = work_item.get("id") or ""
+            children = []
+            roots = {}
+            for category in self.categories.values():
+                if category.get("work_item_id") != wid:
+                    continue
+                cid = category.get("id") or ""
+                steps = [
+                    step for step in self.steps.values()
+                    if step.get("work_item_id") == wid
+                    and step.get("category_id") == cid
+                ]
+                node = {
+                    "id": "cat:" + cid,
+                    "label": category.get("name") or category.get("title") or cid,
+                    "value": "{} 项".format(len(steps)),
+                    "children": [self._step_node(step) for step in steps],
+                }
+                root = category.get("root")
+                if root:
+                    roots.setdefault(str(root), []).append(node)
+                else:
+                    children.append(node)
+            for root_name, root_nodes in roots.items():
+                total = sum(int(str(n.get("value", "0")).rstrip(" 项") or 0)
+                            for n in root_nodes)
+                children.append({
+                    "id": "root:" + root_name,
+                    "label": root_name,
+                    "value": "{} 项".format(total),
+                    "children": root_nodes,
+                })
+            for step in self.steps.values():
+                if step.get("work_item_id") == wid and not step.get("category_id"):
+                    children.append(self._step_node(step))
+            title = work_item.get("title") or ""
+            nodes.append({
+                "id": "wi:" + wid,
+                "label": "{} {}".format(wid, title).strip(),
+                "value": "{} 项".format(len(children)),
+                "children": children,
+            })
+        return nodes
+
+    def status_line(self):
+        total = self.total_phases()
+        if self.finished:
+            done = sum(1 for p in self.phase_order
+                       if self.phases.get(p, {}).get("state") == "done")
+            manual = sum(1 for p in self.phase_order
+                         if self.phases.get(p, {}).get("state") == "manual")
+            if self.ok:
+                text = "任务完成 ✓　{}/{} 阶段".format(done, total)
+                if manual:
+                    text += " · {} 项待人工确认".format(manual)
+            else:
+                text = "任务失败 — 详情见终端输出"
+            failed = []
+            for (phase, round_number), entry in self.history.items():
+                if entry.get("state") == "fail":
+                    failed.append("第{}轮 {}".format(
+                        round_number, PHASE_LABELS.get(phase, phase).split(" · ")[0]))
+            if failed:
+                text += " · 曾失败：" + "、".join(sorted(set(failed))[:2])
+            return text
+        for phase in self.phase_order:
+            entry = self.phases.get(phase)
+            if entry and entry["state"] == "running":
+                text = "{} 运行中".format(PHASE_LABELS.get(phase, phase))
+                current = self.current_step_text() if self.plan else ""
+                return "{} · {}".format(text, current) if current else text
+        current = self.current_step_text() if self.plan else ""
+        return "准备中… · {}".format(current) if current else "准备中…"
+
+    def done_count(self):
+        return sum(1 for p in self.phase_order
+                   if self.phases.get(p, {}).get("state") in {"done", "fail", "manual"})
+
+    def progress(self):
+        return min(1.0, self.done_count() / float(self.total_phases()))
+
+    def elapsed_seconds(self):
+        end = self.finished_at or time.time()
+        return max(0.0, end - self.started_at)
+
+    def elapsed(self):
+        return fmt_duration(self.elapsed_seconds())
+
+    def elapsed_text(self):
+        return ("耗时 " if self.finished else "") + self.elapsed()
+
+    def summary_text(self):
+        lines = [self.task_title(), self.task_subtitle(), self.status_line()]
+        for row in self.rows():
+            value = row.get("value") or ""
+            label = row.get("label") or row.get("text", "")
+            lines.append("{}{}{}".format("  " * row.get("level", 0), label,
+                                         ("  " + value) if value else ""))
+        return "\n".join(line for line in lines if line)
+
+    def rows(self):
+        rows = []
+        for phase in self.phase_order:
+            entry = self.phases.get(phase)
+            if not entry:
+                continue
+            detail = entry.get("detail") or {}
+            children = PHASE_BUILDERS.get(phase, lambda _d: [])(detail)
+            plan_nodes = self._plan_nodes_for(phase)
+            if plan_nodes:
+                if phase in {"init", "refresh", "mcp"}:
+                    children = plan_nodes
+                else:
+                    children = plan_nodes + children
+            history_rounds = sorted(
+                round_number for (name, round_number) in self.history
+                if name == phase)
+            if len(history_rounds) > 1:
+                round_items = []
+                for round_number in history_rounds:
+                    record = self.history[(phase, round_number)]
+                    state = record.get("state")
+                    round_items.append({
+                        "id": "round{}".format(round_number),
+                        "label": "第 {} 轮".format(round_number),
+                        "value": "{} · {}".format(
+                            {"done": "✓", "fail": "✗", "manual": "◌"}.get(state, "○"),
+                            fmt_elapsed(record.get("elapsed"))),
+                        "tone": {"done": "done", "fail": "fail",
+                                 "manual": "manual"}.get(state, "pending"),
+                        "note": [str(record["reason"])] if record.get("reason") else [],
+                    })
+                children = [{
+                    "id": "rounds", "label": "轮次记录",
+                    "value": "{} 轮".format(len(round_items)),
+                    "children": round_items,
+                }] + children
+            state = entry["state"]
+            icon = {"done": "✓", "fail": "✗", "running": "◐",
+                    "manual": "◌"}.get(state, "○")
+            tone = {"done": "done", "fail": "fail", "running": "run",
+                    "manual": "manual"}.get(state, "pending")
+            expanded = phase in self.expanded
+            rows.append({
+                "kind": "row", "id": "phase:" + phase, "level": 0,
+                "glyph": "▾" if expanded else ("▸" if children else "·"),
+                "icon": icon, "label": PHASE_LABELS.get(phase, phase),
+                "value": fmt_elapsed(entry.get("elapsed")),
+                "tone": tone, "expandable": bool(children), "expanded": expanded,
+            })
+            if expanded:
+                for node in children:
+                    self._append_node(rows, node, 1, "phase:" + phase)
+        return rows
+
+    def _append_node(self, rows, node, level, prefix):
+        node_id = prefix + "/" + node["id"]
+        children = node.get("children") or []
+        note = node.get("note") or []
+        expandable = bool(children) or bool(note)
+        expanded = node_id in self.expanded
+        rows.append({
+            "kind": "row", "id": node_id, "level": level,
+            "glyph": "▾" if expanded else ("▸" if expandable else "·"),
+            "icon": "", "label": node.get("label", ""),
+            "value": node.get("value", ""),
+            "tone": node.get("tone", "accent"),
+            "expandable": expandable, "expanded": expanded,
+            "open_path": node.get("open_path"),
+        })
+        if not expanded:
+            return
+        for child in children:
+            self._append_node(rows, child, level + 1, node_id)
+        for line in note:
+            rows.append({
+                "kind": "note", "id": node_id + "/note", "level": level + 1,
+                "text": str(line), "tone": "muted",
+            })
+
+    def tree_height(self):
+        return len(self.rows()) * ROW_H
+
+
+def control_id_for(command, workspace=None, item=None, pid=None):
+    seed = "|".join(str(part or "") for part in (command, workspace, item, pid))
+    return re.sub(r"[^A-Za-z0-9_.-]", "_", command or "task") + "-" + \
+        hashlib.sha1(seed.encode("utf-8")).hexdigest()[:12]
+
+
+def control_paths(control_id):
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", control_id)
+    return CONTROL_DIR / (safe + ".jsonl"), CONTROL_DIR / (safe + ".json")
+
+
+def prepare_control(control_id, meta):
+    """Create the control channel and manifest; returns the control file path."""
+    control_path, manifest_path = control_paths(control_id)
+    CONTROL_DIR.mkdir(parents=True, exist_ok=True)
+    control_path.touch(exist_ok=True)
+    payload = dict(meta or {})
+    for key in ("workspace", "item", "command"):
+        payload.setdefault(key, None)
+    payload.update({"id": control_id, "pid": os.getpid(),
+                    "control": str(control_path), "created": time.time()})
+    manifest_path.write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return control_path
+
+
+def cleanup_control(control_id):
+    _control, manifest_path = control_paths(control_id)
+    try:
+        manifest_path.unlink()
+    except OSError:
+        pass
+
+
+def iter_controls():
+    """Yield live control manifests (dead pids are skipped, not deleted)."""
+    if not CONTROL_DIR.is_dir():
+        return []
+    found = []
+    for path in sorted(CONTROL_DIR.glob("*.json")):
+        try:
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            pid = int(meta.get("pid", 0))
+            if pid <= 0 or not _pid_alive(pid):
+                continue
+            found.append(meta)
+        except (OSError, ValueError, TypeError):
+            continue
+    return found
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False

@@ -66,6 +66,11 @@ cp "<workspace>/index/powerbi/inventory.json" "<workspace>/index/powerbi/invento
      `python pbi_workbench.py reconcile "<workspace>" <ITEM_ID> actual.csv baseline.csv --key <维度1> --metric <指标> --tolerance <容差> --scope "<核对范围说明>"`
    - 若状态为 `fail`，先查看 `run.json` 中的 `top_differences` 与 `dimension_attribution` 定位问题并修复 DAX，直到 `pass`。
 
+### 度量组织与描述规范（Stage 2 落盘与 plan.json 必须遵守）
+- **Display Folder 分层**：根文件夹 = 业务域（如 `Sales`），子文件夹按业务含义命名（如 `Sales Base` 基础求和、`Sales Cumulative` 累计、`Sales Growth` 增长对比、`Sales Rank` 排名）；统一一种语言，禁止中英混用；层级不超过 3 层。制定 plan 时必须为每个新增/修改的度量标注目标文件夹（`folder` 字段），胶囊浮窗直接读取显示。
+- **度量 description**：只写"这个度量是什么"（业务口径），一句话；不写用于哪个页面或视觉对象，不写实现细节。
+- **工作项命名**：动词开头、不带分组概念——"新增度量""修改度量""调整模型关系"；分组概念（Base/Cumulative 等）放在文件夹层，不进标题。
+
 ### Stage 3：报表视觉编辑与跨层校验
 1. 通过 **Report Author CLI** 定点修改 PBIR（只改目标属性，不破坏已有字段绑定与格式）。
 2. 运行结构校验：`powerbi-report-author validate`。

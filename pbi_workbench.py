@@ -1,12 +1,16 @@
 
 import argparse
 import csv
+import ctypes
+import ctypes.util
 import hashlib
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from collections import defaultdict
@@ -14,6 +18,32 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from html.parser import HTMLParser
 from pathlib import Path
+
+from pbi_progress_model import (
+    CONTROL_DIR, control_id_for, iter_controls,
+)
+
+try:  # optional UI dependency; the CLI works without tkinter or a display
+    import tkinter as tk
+    from tkinter import ttk
+except ImportError:  # pragma: no cover - environment without tkinter
+    tk = None
+    ttk = None
+
+if sys.platform == "darwin":
+    try:  # preferred macOS display layer: native NSPanel (Tk 8.5 Aqua often
+        # fails to paint widget content for borderless/agent-spawned windows)
+        import AppKit
+        import Foundation
+        import objc as _objc
+    except ImportError:
+        AppKit = None
+        Foundation = None
+        _objc = None
+else:
+    AppKit = None
+    Foundation = None
+    _objc = None
 
 VERSION = 1
 SCANNER_VERSION = 1
@@ -26,6 +56,7 @@ MATERIALS = IMAGES | NOT_PARSED_EXTENSIONS | {
 SKIP = {".git", ".pbi", ".pbi-workspace", "__pycache__"}
 MAX_BYTES = 30 * 1024 * 1024
 MAX_RECORDS = 3000
+MAX_COMPARISON_ROWS = 400
 MAX_RECORD_CHARS = 1500
 MAX_HITS_PER_FILE = 5
 TOTAL_MARKERS = {
@@ -36,6 +67,231 @@ NOTE_PREFIXES = ("注：", "注:", "备注", "说明", "口径", "note:", "notes
 CURRENCY_CHARS = "¥$€£￥"
 NUMBER_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$")
 COMMA_NUMBER_RE = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$")
+
+
+# ---------------------------------------------------------------------------
+# Progress reporting bus: core logic publishes progress; UI layers subscribe.
+# Listener failures are swallowed (and detach the listener) so the command-line
+# behaviour never depends on a UI layer.
+# ---------------------------------------------------------------------------
+
+class ProgressBus:
+    def __init__(self):
+        self._listener = None
+        self._event_listener = None
+        self._events = None
+        self._writer = None
+        self._round = 1
+        self._phase = None
+        self._phase_started_at = None
+        self._phase_detail = None
+        self._phase_events_seen = []
+        self._task_finished_emitted = False
+        self._events_path = None
+
+    def set_events_path(self, file_path):
+        """Persist lifecycle events to this file as they are emitted."""
+        self._events_path = Path(file_path) if file_path else None
+
+    def flush_events(self, failure=None):
+        if self._events_path is None:
+            return
+        try:
+            write(self._events_path, {
+                "version": VERSION, "created": now(), "failure": failure,
+                "events": list(self._events or []),
+            })
+        except (OSError, ValueError, TypeError):
+            self._events_path = None
+
+    def reset_lifecycle(self):
+        """Forget lifecycle tracking before a command starts."""
+        self._phase_events_seen = []
+        self._task_finished_emitted = False
+
+    def set_listener(self, listener):
+        self._listener = listener
+
+    def set_event_listener(self, listener):
+        self._event_listener = listener
+
+    def set_event_sink(self, sink):
+        self._events = sink
+
+    def set_event_writer(self, writer):
+        """Stream task events as JSON lines to a pipe (capsule helper process)."""
+        self._writer = writer
+
+    def _emit(self, event):
+        if self._events is not None:
+            self._events.append(event)
+        if self._events_path is not None and event.get("event") != "phase_progress":
+            self.flush_events()
+        writer = getattr(self, "_writer", None)
+        if writer is not None:
+            try:
+                writer.write(json.dumps(event, ensure_ascii=False) + "\n")
+                writer.flush()
+            except (OSError, ValueError):
+                self._writer = None
+        listener = self._event_listener
+        if listener is not None:
+            try:
+                listener(event)
+            except Exception:
+                self._event_listener = None
+
+    def task_started(self, task, workspace, item=None, title=None):
+        self._round = 1
+        self._phase = None
+        self._emit({
+            "event": "task_started", "task": task, "workspace": str(workspace),
+            "item": item, "title": title, "round": 1, "time": now(),
+        })
+
+    def goal_planned(self, plan):
+        self._emit({
+            "event": "goal_planned", "goal": plan,
+            "round": self._round, "time": now(),
+        })
+
+    def work_item_planned(self, work_item):
+        self._emit({
+            "event": "work_item_planned", "work_item": work_item,
+            "phase": work_item.get("phase"), "round": self._round,
+            "time": now(),
+        })
+
+    def category_planned(self, category):
+        self._emit({
+            "event": "category_planned", "category": category,
+            "round": self._round, "time": now(),
+        })
+
+    def step_planned(self, step):
+        self._emit({
+            "event": "step_planned", "step": step,
+            "round": self._round, "time": now(),
+        })
+
+    def _step_event(self, kind, step_id, detail=None, reason=None):
+        payload = {"event": kind, "step_id": step_id,
+                   "round": self._round, "time": now()}
+        if detail:
+            payload["detail"] = detail
+        if reason:
+            payload["reason"] = reason
+        self._emit(payload)
+
+    def step_started(self, step_id, detail=None):
+        self._step_event("step_started", step_id, detail=detail)
+
+    def step_done(self, step_id, detail=None):
+        self._step_event("step_done", step_id, detail=detail)
+
+    def step_failed(self, step_id, reason, detail=None):
+        self._step_event("step_failed", step_id, reason=reason, detail=detail)
+
+    def step_manual(self, step_id, reason, detail=None):
+        self._step_event("step_manual", step_id, reason=reason, detail=detail)
+
+    def phase_started(self, phase, detail=None):
+        self._phase = phase
+        self._phase_started_at = time.time()
+        self._phase_detail = detail
+        self._phase_events_seen.append(phase)
+        self._emit({
+            "event": "phase_started", "phase": phase, "round": self._round,
+            "detail": detail, "time": now(),
+        })
+
+    def phase_progress(self, done, total=None, message=""):
+        self._emit({
+            "event": "phase_progress", "phase": self._phase,
+            "round": self._round, "done": done, "total": total,
+            "message": message, "time": now(),
+        })
+
+    def phase_done(self, detail=None):
+        elapsed = (
+            time.time() - self._phase_started_at if self._phase_started_at else 0.0
+        )
+        detail = self._merge_detail(detail)
+        self._phase_events_seen.append(self._phase)
+        self._emit({
+            "event": "phase_done", "phase": self._phase, "round": self._round,
+            "elapsed_seconds": round(elapsed, 3), "detail": detail,
+            "time": now(),
+        })
+        self._phase = None
+        self._phase_started_at = None
+
+    def phase_failed(self, reason, detail=None):
+        elapsed = (
+            time.time() - self._phase_started_at if self._phase_started_at else 0.0
+        )
+        detail = self._merge_detail(detail)
+        self._phase_events_seen.append(self._phase)
+        self._emit({
+            "event": "phase_failed", "phase": self._phase, "round": self._round,
+            "reason": reason, "elapsed_seconds": round(elapsed, 3),
+            "detail": detail, "time": now(),
+        })
+        self._phase = None
+        self._phase_started_at = None
+
+    def phase_manual(self, reason, detail=None):
+        """A phase recorded but requiring human confirmation (not a pass)."""
+        elapsed = (
+            time.time() - self._phase_started_at if self._phase_started_at else 0.0
+        )
+        detail = self._merge_detail(detail)
+        self._phase_events_seen.append(self._phase)
+        self._emit({
+            "event": "phase_manual", "phase": self._phase, "round": self._round,
+            "reason": reason, "elapsed_seconds": round(elapsed, 3),
+            "detail": detail, "time": now(),
+        })
+        self._phase = None
+        self._phase_started_at = None
+
+    def _merge_detail(self, detail):
+        """Keep the payload started with the phase, then overlay the result."""
+        merged = dict(self._phase_detail or {})
+        merged.update(detail or {})
+        self._phase_detail = None
+        return merged
+
+    def round_started(self, round_number):
+        self._round = round_number
+        self._emit({
+            "event": "round_started", "round": round_number, "time": now(),
+        })
+
+    def task_finished(self, ok, reason=None):
+        self._task_finished_emitted = True
+        self._emit({
+            "event": "task_finished", "ok": ok, "reason": reason,
+            "round": self._round, "time": now(),
+        })
+
+    def report(self, stage, done=0, total=None, message=""):
+        listener = self._listener
+        if listener is None:
+            return
+        self.phase_progress(done, total, message)
+        try:
+            listener(stage, done, total, message)
+        except Exception:
+            self._listener = None
+
+
+PROGRESS = ProgressBus()
+
+
+def report_progress(stage, done=0, total=None, message=""):
+    PROGRESS.report(stage, done, total, message)
+
 
 def now():
     return datetime.now(timezone.utc).isoformat()
@@ -501,10 +757,13 @@ def inventory(project, pbip_name):
     )
     dax_col_re = re.compile(r"('(?:[^']|'')+'|[A-Za-z_][A-Za-z0-9_ ]*)\[([^\]]+)\]")
 
-    for artifact in read_json(entry_file).get("artifacts", []):
+    for artifact_index, artifact in enumerate(
+        read_json(entry_file).get("artifacts", []), 1
+    ):
         relative = artifact.get("report", {}).get("path")
         if not relative:
             continue
+        report_progress("scan", artifact_index, None, f"PBIP artifact: {relative}")
         report = (project / relative).resolve()
         if not inside(report, project) or not report.is_dir():
             warnings.append(f"Report path not available: {relative}")
@@ -541,7 +800,9 @@ def inventory(project, pbip_name):
             root = model / "definition"
             if inside(root, project) and root.is_dir():
                 data["model"] = model.relative_to(project).as_posix()
-                for file in files(root):
+                root_files = list(files(root))
+                tmdl_seen = 0
+                for file in root_files:
                     rel_model = file.relative_to(root)
                     if rel_model.as_posix() == "relationships.tmdl":
                         data["relationship_files"].append(
@@ -560,6 +821,11 @@ def inventory(project, pbip_name):
                         continue
                     if rel_model.parts[0] != "tables" or file.suffix != ".tmdl":
                         continue
+                    tmdl_seen += 1
+                    report_progress(
+                        "scan", tmdl_seen, len(root_files),
+                        f"TMDL tables: {rel_model.name}",
+                    )
 
                     declarations = []
                     current_table = unquote_tmdl(file.stem)
@@ -686,9 +952,15 @@ def inventory(project, pbip_name):
         if not inside(pages, project) or not pages.is_dir():
             warnings.append(f"No enhanced PBIR pages directory: {data['report']}")
             continue
-        for file in files(pages):
-            if file.name != "page.json" or file.parent.parent != pages:
-                continue
+        page_files = [
+            file for file in files(pages)
+            if file.name == "page.json" and file.parent.parent == pages
+        ]
+        for page_index, file in enumerate(page_files, 1):
+            report_progress(
+                "scan", page_index, len(page_files),
+                f"Pages: {file.parent.name} ({data['report']})",
+            )
             obj = read_json(file)
             page_refs = dedupe_field_refs(extract_pbir_field_refs(obj))
             page = {
@@ -915,8 +1187,13 @@ def refresh(workspace, status_only=False):
     model = inventory(project, cfg["pbip"])
     current = {}
     reused = 0
-    for file in files(materials):
+    material_files = list(files(materials))
+    for material_index, file in enumerate(material_files, 1):
         relative = file.relative_to(materials).as_posix()
+        report_progress(
+            "materials", material_index, len(material_files),
+            f"Indexing: {relative}",
+        )
         digest = fingerprint(file)
         cache_id = hashlib.sha256(relative.encode("utf-8")).hexdigest()
         cache = workspace / "index" / "materials" / (cache_id + ".json")
@@ -1318,8 +1595,12 @@ def context(workspace, item, terms, extra_glossary=None):
     manifest = read_json(workspace / "sources" / "manifest.json")
     model = read_json(workspace / "index" / "powerbi" / "inventory.json")
     hits, images, objects, incomplete = [], [], [], []
-
-    for relative, info in manifest.items():
+    manifest_entries = list(manifest.items())
+    for entry_index, (relative, info) in enumerate(manifest_entries, 1):
+        report_progress(
+            "search", entry_index, len(manifest_entries),
+            f"Searching: {relative}",
+        )
         status = info.get("status", "unknown")
         if status == "image_reference":
             m_rel = matched_words(relative)
@@ -1568,6 +1849,17 @@ def reconcile(
             raise ValueError("Relative tolerance must be non-negative and finite.")
 
     run = folder / "runs" / ("RUN-" + uuid.uuid4().hex[:12])
+    task_events = PROGRESS._events
+    if task_events is None:
+        PROGRESS.set_event_sink([])
+        task_events = PROGRESS._events
+    standalone_phase = PROGRESS._phase != "check"
+    if standalone_phase:
+        PROGRESS.phase_started("check", {
+            "actual": actual.name, "baseline": baseline.name,
+            "keys": keys, "metrics": metrics, "tolerance": str(threshold),
+            "scope": scope,
+        })
     report = {
         "version": VERSION, "created": now(), "status": "running",
         "scope_user_asserted": scope, "scope_verified_by_tool": False,
@@ -1622,6 +1914,10 @@ def reconcile(
             raise ValueError("Input changed during the run. Run again.")
 
         all_keys = sorted(left.keys() | right.keys())
+        report_progress(
+            "reconcile", 0, len(all_keys),
+            f"Comparing {len(all_keys)} keys across {len(metrics)} metric(s)",
+        )
         counts = dict(within_tolerance=0, over_tolerance=0,
                       actual_only=0, baseline_only=0)
         per_metric = {
@@ -1634,6 +1930,7 @@ def reconcile(
         }
         net = absolute = Decimal(0)
         differences = []
+        comparison_rows = []
         dim_stats = defaultdict(lambda: {"count": 0, "abs_gap": Decimal(0)})
 
         with localcontext() as ctx:
@@ -1663,6 +1960,15 @@ def reconcile(
                         kind = "within_tolerance" if (within_abs or within_rel) else "over_tolerance"
                     counts[kind] += 1
                     per_metric[m][kind] += 1
+                    if len(comparison_rows) < MAX_COMPARISON_ROWS:
+                        comparison_rows.append({
+                            "key": list(key),
+                            "metric": m,
+                            "kind": kind,
+                            "actual": None if x is None else str(x),
+                            "baseline": None if y is None else str(y),
+                            "gap": None if gap is None else str(gap),
+                        })
                     if kind != "within_tolerance":
                         differences.append({
                             "key": list(key), "metric": m, "kind": kind,
@@ -1675,6 +1981,7 @@ def reconcile(
                             dim_stats[key[0]]["abs_gap"] += abs(gap)
 
         write(run / "differences.json", differences)
+        write(run / "comparison.json", comparison_rows)
         top_diffs = sorted(
             differences,
             key=lambda d: abs(Decimal(d["gap"])) if d["gap"] is not None else Decimal("Infinity"),
@@ -1712,11 +2019,1140 @@ def reconcile(
     except OSError as exc:
         report.update(status="error", reason=str(exc))
     write(run / "run.json", report)
+    if standalone_phase:
+        write(run / "events.json", task_events or [])
+        PROGRESS.set_event_sink(None)
+        if report.get("status") in {"not_comparable", "error"}:
+            PROGRESS.phase_failed(report.get("reason") or report.get("status"))
+        else:
+            detail = _check_detail(
+                {"run": str(run), "summary": report},
+                keys=keys, metrics=metrics, tolerance=str(threshold),
+                scope=scope, ignore_totals=ignore_totals)
+            PROGRESS.phase_done(dict(detail, status=report.get("status")))
     return {"run": str(run), "summary": report}
+
+# ---------------------------------------------------------------------------
+# Progress display layers: a compact CLI listener (stderr) and an optional
+# always-on-top Tkinter window. The Tk window runs its mainloop on the main
+# thread while the command executes in a worker thread.
+# ---------------------------------------------------------------------------
+
+STAGE_LABELS = {
+    "scan": "扫描 PBIP",
+    "materials": "索引材料",
+    "search": "证据检索",
+    "reconcile": "数值对账",
+    "done": "完成",
+}
+
+_CLI_PROGRESS_STATE = {"stage": "", "done": 0, "total": None}
+
+
+def macos_display_session_ready():
+    """False in headless/sandboxed sessions: AppKit would abort there.
+
+    CGGetOnlineDisplayList talks to the WindowServer without touching
+    NSApplication, so it can probe GUI access safely; AppKit's
+    sharedApplication() abort()s the whole process when the WindowServer is
+    unreachable, and that abort cannot be caught from Python.
+    """
+    cached = _DISPLAY_SESSION_CACHE["ready"]
+    if cached is not None:
+        return cached
+    ready = True
+    try:
+        services = ctypes.CDLL(ctypes.util.find_library("ApplicationServices"))
+        get_online = services.CGGetOnlineDisplayList
+        get_online.restype = ctypes.c_int
+        get_online.argtypes = [
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        displays = (ctypes.c_uint32 * 8)()
+        display_count = ctypes.c_uint32(0)
+        status = get_online(8, displays, ctypes.byref(display_count))
+        ready = status == 0 and display_count.value > 0
+    except (OSError, AttributeError):
+        ready = True
+    _DISPLAY_SESSION_CACHE["ready"] = ready
+    return ready
+
+
+_DISPLAY_SESSION_CACHE = {"ready": None}
+
+
+def progress_window_unavailable_reason():
+    """Human-readable reason the floating window cannot open, or None."""
+    if sys.platform == "darwin":
+        if AppKit is None:
+            return "PyObjC (AppKit) is not installed in this Python environment"
+        if not macos_display_session_ready():
+            return "no GUI display session (headless or sandboxed run)"
+    elif tk is None:
+        return "tkinter is not installed in this Python environment"
+    return None
+
+
+def make_cli_progress_listener():
+    """Compact one-line stderr progress output; safe when stdout carries JSON."""
+
+    def listener(stage, done, total, message):
+        state = _CLI_PROGRESS_STATE
+        if stage != state["stage"]:
+            if state["stage"]:
+                sys.stderr.write("\n")
+            state["stage"] = stage
+            state["done"] = 0
+        state["done"] = done
+        state["total"] = total
+        suffix = f"/{total}" if total is not None else ""
+        text = (message or "").replace("\n", " ")[:60]
+        sys.stderr.write(f"\r[{STAGE_LABELS.get(stage, stage)}] {done}{suffix} {text}")
+        sys.stderr.flush()
+
+    return listener
+
+
+if AppKit is not None and Foundation is not None:
+    class _PanelCloseHandler(Foundation.NSObject):
+        """ObjC target for the capsule's close button (must be an NSObject)."""
+
+        def initWithCallback_(self, callback):
+            self = _objc.super(_PanelCloseHandler, self).init()
+            if self is None:
+                return None
+            self._callback = callback
+            return self
+
+        def closeClicked_(self, sender):
+            callback = getattr(self, "_callback", None)
+            if callback is not None:
+                callback()
+
+else:  # pragma: no cover - non-macOS / no PyObjC
+    _PanelCloseHandler = None
+
+
+class NSPanelWindow:
+    """Native macOS HUD panel (PyObjC) - the macOS display layer.
+
+    Verified to paint content where Apple's bundled Tk 8.5 Aqua renders only
+    an empty shell for borderless or agent-spawned windows. Manual
+    nextEventMatchingMask pump: no NSTimer, no selector magic, clean exits.
+    """
+
+    WIDTH, HEIGHT = 360, 214
+
+    def __init__(self, command_name):
+        self.command_name = command_name
+        self.queue = queue.Queue()
+        self.closed = False
+        self.finished = False
+        self.started = time.time()
+        self.started_at = self.started
+        self.panel = None
+        self.app = None
+        if AppKit is None or Foundation is None:
+            return
+        try:
+            app = AppKit.NSApplication.sharedApplication()
+            app.setActivationPolicy_(AppKit.NSApplicationActivationPolicyAccessory)
+            screen = AppKit.NSScreen.mainScreen().frame()
+            x = screen.origin.x + screen.size.width - self.WIDTH - 20
+            y = screen.origin.y + screen.size.height - self.HEIGHT - 70
+            panel = AppKit.NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+                Foundation.NSMakeRect(x, y, self.WIDTH, self.HEIGHT),
+                AppKit.NSWindowStyleMaskBorderless
+                | AppKit.NSWindowStyleMaskNonactivatingPanel,
+                AppKit.NSBackingStoreBuffered, False,
+            )
+            panel.setLevel_(AppKit.NSPopUpMenuWindowLevel)
+            panel.setCollectionBehavior_(
+                AppKit.NSWindowCollectionBehaviorCanJoinAllSpaces
+                | AppKit.NSWindowCollectionBehaviorFullScreenAuxiliary)
+            panel.setOpaque_(False)
+
+            view = AppKit.NSView.alloc().initWithFrame_(
+                Foundation.NSMakeRect(0, 0, self.WIDTH, self.HEIGHT))
+            view.setWantsLayer_(True)
+            bg = AppKit.NSColor.colorWithSRGBRed_green_blue_alpha_(
+                0.118, 0.118, 0.18, 0.97)
+            view.layer().setBackgroundColor_(bg.CGColor())
+            view.layer().setCornerRadius_(8.0)
+            panel.setContentView_(view)
+
+            def color(r, g, b, a=1.0):
+                return AppKit.NSColor.colorWithSRGBRed_green_blue_alpha_(r, g, b, a)
+
+            def label(x_, y_, w_, h_, text, size, col):
+                lbl = AppKit.NSTextField.labelWithString_(text)
+                lbl.setFrame_(Foundation.NSMakeRect(x_, y_, w_, h_))
+                lbl.setTextColor_(col)
+                lbl.setFont_(AppKit.NSFont.fontWithName_size_("Menlo", size))
+                view.addSubview_(lbl)
+                return lbl
+
+            label(16, 188, 250, 16, f"pbi-workbench \u00b7 {command_name}", 11,
+                  color(0.80, 0.84, 0.96))
+            self.bar = AppKit.NSProgressIndicator.alloc().initWithFrame_(
+                Foundation.NSMakeRect(16, 166, self.WIDTH - 32, 6))
+            self.bar.setIndeterminate_(False)
+            self.bar.setMinValue_(0.0)
+            self.bar.setMaxValue_(1.0)
+            self.bar.setDoubleValue_(0.0)
+            self.bar.setStyle_(AppKit.NSProgressIndicatorStyleBar)
+            self.bar.setIndeterminate_(False)
+            view.addSubview_(self.bar)
+            self.status_blue = color(0.54, 0.71, 0.98)
+            self.status_green = color(0.65, 0.89, 0.63)
+            self.status_red = color(0.95, 0.55, 0.65)
+            self._muted = color(0.65, 0.68, 0.78)
+            self.status = label(16, 140, 320, 16, "\u51c6\u5907\u4e2d\u2026", 11,
+                                self.status_blue)
+            self.detail = label(16, 120, self.WIDTH - 32, 13, "", 9,
+                                color(0.65, 0.68, 0.78))
+            self.round_label = label(16, 100, 160, 13, "\u7b2c 1 \u8f6e", 9,
+                                     color(0.98, 0.89, 0.68))
+            self.elapsed_label = label(200, 100, 140, 13, "0:00", 9,
+                                       color(0.65, 0.68, 0.78))
+            self.phase_lines = [
+                label(20, 74 - i * 15, self.WIDTH - 40, 14, "", 9.5,
+                      color(0.65, 0.68, 0.78))
+                for i in range(5)
+            ]
+            self._phase_state = {}
+            self._phase_order = ["init", "refresh", "mcp", "check", "visual"]
+            self.close_btn = AppKit.NSButton.alloc().initWithFrame_(
+                Foundation.NSMakeRect(self.WIDTH - 30, self.HEIGHT - 26, 20, 20))
+            self.close_btn.setBezelStyle_(AppKit.NSBezelStyleRoundRect)
+            self.close_btn.setTitle_("\u2715")
+            self.close_btn.setFont_(AppKit.NSFont.systemFontOfSize_(9))
+            self.close_btn.setBordered_(False)
+            self.close_handler = _PanelCloseHandler.alloc().initWithCallback_(self.close)
+            self.close_btn.setTarget_(self.close_handler)
+            self.close_btn.setAction_("closeClicked:")
+            view.addSubview_(self.close_btn)
+            self.app = app
+            self.panel = panel
+        except Exception as exc:  # never crash the CLI over the HUD
+            if os.environ.get("PBI_PROGRESS_DEBUG"):
+                import traceback
+                traceback.print_exc()
+            print(
+                f"Progress window init failed ({type(exc).__name__}: {exc}); "
+                "falling back to stderr progress lines.",
+                file=sys.stderr,
+            )
+            self.panel = None
+
+    def start(self):
+        if self.panel is None:
+            return False
+        try:
+            self.panel.orderFrontRegardless()
+        except Exception:
+            return False
+        return True
+
+    def on_report(self, stage, done, total, message):
+        """Queue a report from the job thread; the main-thread pump paints it."""
+        self.queue.put({
+            "stage": stage, "done": done, "total": total, "message": message,
+        })
+
+    def on_task_event(self, event):
+        """Queue a task-level event (capsule UI): phase/round transitions."""
+        self.queue.put({"task_event": event})
+
+    _PHASE_ICONS = {"pending": "\u25cb", "running": "\u25d0", "done": "\u2713",
+                    "fail": "\u2717"}
+    _PHASE_NAMES = {
+        "init": "\u2460 init \u00b7 \u5de5\u4f5c\u533a\u521d\u59cb\u5316",
+        "refresh": "\u2461 refresh \u00b7 \u7d22\u5f15\u4e0e\u65ad\u94fe\u626b\u63cf",
+        "mcp": "\u2462 MCP \u00b7 Authoring \u4fee\u6539\u6a21\u578b",
+        "check": "\u2463 \u5bf9\u6570\u6838\u9a8c \u00b7 reconcile",
+        "visual": "\u2464 Desktop \u00b7 \u89c6\u89c9\u6838\u9a8c",
+    }
+
+    def _paint_phases(self):
+        visible = [p for p in self._phase_order if p in self._phase_state]
+        for i, line in enumerate(self.phase_lines):
+            if i < len(visible):
+                phase = visible[i]
+                state = self._phase_state[phase]
+                icon = self._PHASE_ICONS.get(state, "\u25cb")
+                name = self._PHASE_NAMES.get(phase, phase)
+                info = ""
+                if state == "done" and phase in getattr(self, "_phase_elapsed", {}):
+                    info = f" {self._phase_elapsed[phase]:.1f}s"
+                elif state == "fail" and phase in getattr(self, "_phase_fail", {}):
+                    info = f" \u2014 {self._phase_fail[phase][:24]}"
+                elif state == "running":
+                    info = " \u2026"
+                line.setStringValue_(f"{icon} {name}{info}")
+                if state == "done":
+                    line.setTextColor_(self.status_green)
+                elif state == "fail":
+                    line.setTextColor_(self.status_red)
+                elif state == "running":
+                    line.setTextColor_(self.status_blue)
+                else:
+                    line.setTextColor_(self._muted)
+            else:
+                line.setStringValue_("")
+
+    def _phase_detail(self, phase, detail):
+        """One-line summary shown under the status for the phase just finished."""
+        if phase == "init":
+            return detail.get("workspace", "")
+        if phase == "refresh":
+            return ""
+        if phase == "mcp":
+            changes = detail.get("changes") or []
+            if not changes:
+                return ""
+            adds = sum(1 for c in changes if c.get("action") == "add")
+            mods = sum(1 for c in changes if c.get("action") == "modify")
+            rm = sum(1 for c in changes if c.get("action") == "remove")
+            parts = []
+            if adds:
+                parts.append(f"\u65b0\u589e {adds}")
+            if mods:
+                parts.append(f"\u4fee\u6539 {mods}")
+            if rm:
+                parts.append(f"\u5220\u9664 {rm}")
+            return "\u5ea6\u91cf\u503c " + " \u00b7 ".join(parts) if parts else ""
+        if phase == "check":
+            status = detail.get("status")
+            counts = detail.get("counts") or {}
+            if status == "pass":
+                return (f"\u5bf9\u9a8c {counts.get('within_tolerance', 0)} \u952e "
+                        "\u5168\u90e8\u901a\u8fc7")
+            top = (detail.get("top_differences") or [])
+            if top:
+                first = top[0]
+                key = " / ".join(str(k) for k in first.get("key", []))
+                return f"\u8d85\u5dee {len(top)} \u5904 \u00b7 {key} {first.get('gap')}"
+            return "\u5bf9\u6570\u5931\u8d25"
+        if phase == "visual":
+            return "\u89c6\u89c9\u6838\u9a8c\u5df2\u8bb0\u5f55"
+        return ""
+
+    def _refresh_elapsed(self):
+        if self.finished:
+            return
+        total = int(time.time() - self.started_at)
+        self.elapsed_label.setStringValue_(
+            f"{total // 60}:{total % 60:02d}")
+        done = sum(
+            1 for s in self._phase_state.values() if s in {"done", "fail"})
+        self.bar.setDoubleValue_(done / float(len(self._phase_order)))
+
+    def _apply(self, event):
+        if event.get("task_event"):
+            ev = event["task_event"]
+            kind = ev.get("event")
+            phase = ev.get("phase")
+            if kind == "task_started":
+                self.round_num = 1
+                self._phase_state = {}
+                self._phase_elapsed = {}
+                self._phase_fail = {}
+            elif kind == "round_started":
+                self.round_num = ev.get("round", self.round_num)
+            elif kind == "phase_started":
+                self._phase_state[phase] = "running"
+                self.status.setStringValue_(f"{self._PHASE_NAMES.get(phase, phase)} \u8fd0\u884c\u4e2d")
+                self.detail.setStringValue_("")
+            elif kind == "phase_done":
+                self._phase_state[phase] = "done"
+                elapsed = ev.get("elapsed_seconds")
+                if elapsed is not None:
+                    self._phase_elapsed = getattr(self, "_phase_elapsed", {})
+                    self._phase_elapsed[phase] = elapsed
+                detail = ev.get("detail") or {}
+                self.detail.setStringValue_(self._phase_detail(phase, detail))
+                if phase == "check":
+                    st = detail.get("status")
+                    if st == "pass":
+                        self.status.setStringValue_("\u5bf9\u6570\u901a\u8fc7 \u2713")
+                        self.status.setTextColor_(self.status_green)
+            elif kind == "phase_failed":
+                self._phase_state[phase] = "fail"
+                self._phase_fail = getattr(self, "_phase_fail", {})
+                self._phase_fail[phase] = str(ev.get("reason", ""))[:28]
+                self.status.setStringValue_(f"{self._PHASE_NAMES.get(phase, phase)} \u5931\u8d25")
+                self.status.setTextColor_(self.status_red)
+            elif kind == "task_finished":
+                ok = ev.get("ok")
+                self.status.setStringValue_(
+                    "\u4efb\u52a1\u5b8c\u6210 \u2713" if ok else "\u4efb\u52a1\u5931\u8d25 \u2717")
+                self.status.setTextColor_(self.status_green if ok else self.status_red)
+                done_count = sum(
+                    1 for s in self._phase_state.values() if s == "done")
+                self.detail.setStringValue_(
+                    f"{done_count}/{len(self._phase_order)} \u9636\u6bb5\u5b8c\u6210"
+                    f" \u00b7 \u7b2c {getattr(self, 'round_num', 1)} \u8f6e")
+            self.round_label.setStringValue_(f"\u7b2c {getattr(self, 'round_num', 1)} \u8f6e")
+            self._paint_phases()
+            return
+        stage = event.get("stage", "")
+        total = event.get("total")
+        done = event.get("done", 0)
+        label = STAGE_LABELS.get(stage, stage)
+        self.status.setStringValue_(f"{label} {done}/{total}")
+        self.detail.setStringValue_(
+            (event.get("message") or "").replace("\n", " ")[:60])
+        self.bar.setDoubleValue_(done / total if total else 0.0)
+
+    def _finish(self, success, message):
+        self.finished = True
+        self.final_elapsed = int(time.time() - self.started_at)
+        self.elapsed_label.setStringValue_(
+            f"{self.final_elapsed // 60}:{self.final_elapsed % 60:02d}")
+        if message:
+            self.detail.setStringValue_(message.replace("\n", " ")[:70])
+        if success:
+            self.status.setStringValue_("\u4efb\u52a1\u5b8c\u6210 \u2713")
+            self.status.setTextColor_(self.status_green)
+        else:
+            self.status.setStringValue_(
+                "\u4efb\u52a1\u5931\u8d25 \u2014 \u8be6\u60c5\u89c1\u7ec8\u7aef\u8f93\u51fa")
+            self.status.setTextColor_(self.status_red)
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.panel.orderOut_(None)
+        except Exception:
+            pass
+
+    def run(self):
+        """Pump UI events + paint queued reports on the main thread.
+
+        The capsule stays visible until the user closes it (click or Esc);
+        nothing closes it automatically — total elapsed time stays readable.
+        """
+        if self.panel is None:
+            return
+        while not self.closed:
+            self._refresh_elapsed()
+            event = self.app.nextEventMatchingMask_untilDate_inMode_dequeue_(
+                AppKit.NSEventMaskAny,
+                Foundation.NSDate.dateWithTimeIntervalSinceNow_(0.03),
+                AppKit.NSDefaultRunLoopMode, True)
+            if event is not None:
+                self.app.sendEvent_(event)
+            try:
+                while True:
+                    item = self.queue.get_nowait()
+                    if item.get("terminal"):
+                        self._finish(bool(item.get("success")), str(item.get("message", "")))
+                        break
+                    self._apply(item)
+            except queue.Empty:
+                pass
+
+
+class TkProgressWindow:
+    """Tkinter display layer for Windows/Linux (macOS uses NSPanelWindow)."""
+
+    def __init__(self, command_name):
+        self.command_name = command_name
+        self.queue = queue.Queue()
+        self.closed = False
+        self.finished = False
+        self.started = time.time()
+        self._last_stage = ""
+        self._last_total = None
+        self.root = None
+        if tk is None:
+            return
+        self.colors = {
+            "bg": "#1e1e2e", "fg": "#cdd6f4", "muted": "#a6adc8",
+            "accent": "#89b4fa", "ok": "#a6e3a1", "err": "#f38ba8",
+            "bar_trough": "#313244",
+        }
+        self.root = tk.Tk()
+        self.root.title("pbi-workbench progress")
+        self.root.configure(bg=self.colors["bg"])
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure(
+            "Workbench.Horizontal.TProgressbar",
+            troughcolor=self.colors["bar_trough"],
+            background=self.colors["accent"],
+            borderwidth=0, thickness=8,
+        )
+        outer = tk.Frame(self.root, bg=self.colors["bg"], padx=14, pady=10)
+        outer.pack(fill="both", expand=True)
+        self.title_var = tk.StringVar(value=f"pbi-workbench \u00b7 {command_name}")
+        tk.Label(
+            outer, textvariable=self.title_var, bg=self.colors["bg"],
+            fg=self.colors["fg"], font=("Menlo", 11, "bold"),
+        ).pack(anchor="w")
+        self.time_var = tk.StringVar(value="0:00")
+        tk.Label(
+            outer, textvariable=self.time_var, bg=self.colors["bg"],
+            fg=self.colors["muted"], font=("Menlo", 10),
+        ).pack(anchor="e")
+        self.bar = ttk.Progressbar(
+            outer, style="Workbench.Horizontal.TProgressbar",
+            maximum=1, value=0,
+        )
+        self.bar.pack(fill="x", pady=8)
+        self.status_var = tk.StringVar(value="\u51c6\u5907\u4e2d\u2026")
+        self.status_label = tk.Label(
+            outer, textvariable=self.status_var, bg=self.colors["bg"],
+            fg=self.colors["accent"], font=("Menlo", 10), anchor="w",
+        )
+        self.status_label.pack(fill="x")
+        self.detail_var = tk.StringVar(value="")
+        tk.Label(
+            outer, textvariable=self.detail_var, bg=self.colors["bg"],
+            fg=self.colors["muted"], font=("Menlo", 9), anchor="w",
+        ).pack(fill="x", pady=(2, 0))
+        self.close_button = tk.Button(
+            outer, text="\u5173\u95ed (Esc)", command=self.close,
+            bg=self.colors["bar_trough"], fg=self.colors["fg"],
+            activebackground=self.colors["fg"], activeforeground=self.colors["bg"],
+            relief="flat", font=("Menlo", 9),
+        )
+        self.root.bind("<Escape>", lambda event: self.close())
+
+    def start(self):
+        if self.root is None:
+            return False
+        try:
+            self.root.withdraw()
+            self.root.overrideredirect(True)
+            self.root.attributes("-topmost", True)
+            try:
+                screen_width = self.root.winfo_screenwidth()
+            except Exception:
+                screen_width = 1440
+            self.root.geometry(f"+{max(0, screen_width - 404)}+44")
+            self.root.deiconify()
+            self.root.after(100, self._poll)
+        except Exception:
+            return False
+        return True
+
+    def on_report(self, stage, done, total, message):
+        """Queue a report from the job thread; the main-thread poll paints it."""
+        self.queue.put({
+            "stage": stage, "done": done, "total": total, "message": message,
+        })
+
+    def _poll(self):
+        if self.closed or self.root is None:
+            return
+        try:
+            while True:
+                self._apply(self.queue.get_nowait())
+        except queue.Empty:
+            pass
+        elapsed = max(0, int(time.time() - self.started))
+        self.time_var.set(f"{elapsed // 60}:{elapsed % 60:02d}")
+        if not self.finished:
+            self.root.after(100, self._poll)
+
+    def _apply(self, event):
+        if event.get("terminal"):
+            # Terminal marker uses its own key: the per-item count field is
+            # also called "done" and is non-zero on every progress event.
+            self._finish(bool(event.get("success")), str(event.get("message", "")))
+            return
+        stage = event.get("stage", "")
+        if stage != self._last_stage:
+            self._last_stage = stage
+            self._last_total = None
+        total = event.get("total")
+        done = event.get("done", 0)
+        if total is not None and int(total) > 0 and int(total) != self._last_total:
+            self._last_total = int(total)
+            self.bar.config(maximum=int(total))
+        self.bar.config(value=done if self._last_total else 0)
+        label = STAGE_LABELS.get(stage, stage)
+        count = f"{done}/{total}" if total is not None else str(done)
+        self.status_var.set(f"{label} {count}")
+        self.detail_var.set((event.get("message") or "").replace("\n", " ")[:70])
+
+    def _finish(self, success, message):
+        self.finished = True
+        if message:
+            self.detail_var.set(message.replace("\n", " ")[:70])
+        if success:
+            self.status_var.set("\u5b8c\u6210 \u2713")
+            self.status_label.config(foreground=self.colors["ok"])
+            self.bar.config(value=self.bar["maximum"])
+            self.root.after(1200, self.close)
+        else:
+            self.status_var.set("\u5931\u8d25 \u2014 \u8be6\u60c5\u89c1\u7ec8\u7aef\u8f93\u51fa")
+            self.status_label.config(foreground=self.colors["err"])
+            self.close_button.pack(fill="x", pady=(8, 0))
+
+    def close(self):
+        if self.closed:
+            return
+        self.closed = True
+        if self.root is not None:
+            try:
+                self.root.destroy()
+            except Exception:
+                pass
+
+    def run(self):
+        """Run mainloop() on the main thread until the window is closed."""
+        if self.root is None:
+            return
+        try:
+            self.root.mainloop()
+        except Exception:
+            pass
+
+
+def resolve_progress_mode(mode):
+    """Window mode only for interactive TTY use.
+
+    Human runs the CLI in a terminal (TTY present) -> floating window.
+    Agent/CI/pipe runs (stdout redirected) -> stderr progress lines only.
+    macOS needs PyObjC for the native panel; other platforms need tkinter.
+    """
+    if mode == "off":
+        return "off"
+    reason = progress_window_unavailable_reason()
+    # The detached capsule renderer is macOS-only; on other platforms the
+    # stderr listener is the working path (tk is no longer used for windows).
+    ui_ready = reason is None and sys.platform == "darwin"
+    if mode == "on":
+        # A forced "on" still degrades to CLI lines without a TTY: the window
+        # path is only verified-stable for interactive use, and piped stdout
+        # is exactly where Apple's Tk 8.5 hangs (see run()).
+        if ui_ready and sys.stdout is not None and sys.stdout.isatty():
+            return "window"
+        return "cli"
+    if sys.stdout is not None and sys.stdout.isatty() and ui_ready:
+        return "window"
+    return "cli"
+
+
+def _auto_success(result, success_check=None):
+    """Derive a terminal ok flag for commands that do not emit one."""
+    if success_check is not None:
+        return bool(success_check(result))
+    if isinstance(result, dict):
+        for key in ("ok", "no_new_breaks"):
+            if key in result:
+                return bool(result[key])
+        summary = result.get("summary")
+        if isinstance(summary, dict) and "status" in summary:
+            return summary["status"] == "pass"
+    return True
+
+
+def run_with_progress_window(command_name, func, success_check=None,
+                             workspace=None, item=None):
+    """Run func() with the capsule visible in a separate process.
+
+    The capsule owns its own event loop and stays on screen after the command
+    finishes, so the CLI returns immediately instead of blocking on the UI.
+    Commands that emit their own lifecycle (run, reconcile) are left alone;
+    all others get a synthetic task/phase lifecycle so the capsule always
+    reaches a terminal state. Falls back to stderr lines when it cannot start.
+    """
+    capsule = start_capsule_process(command_name, workspace, item)
+    if capsule is None:
+        PROGRESS.set_listener(make_cli_progress_listener())
+        try:
+            return func()
+        finally:
+            PROGRESS.set_listener(None)
+    PROGRESS.reset_lifecycle()
+    PROGRESS.set_event_writer(capsule.writer)
+    standalone = command_name != "run"
+    synthetic_phase = standalone and command_name not in {"run", "reconcile"}
+    result = None
+    failed = False
+    try:
+        if standalone:
+            PROGRESS.task_started(command_name, workspace or "", item)
+        if synthetic_phase:
+            PROGRESS.phase_started(command_name, {"mode": "cli-command"})
+        result = func()
+        return result
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        ok = False if failed else _auto_success(result, success_check)
+        if synthetic_phase:
+            if ok:
+                PROGRESS.phase_done({})
+            else:
+                PROGRESS.phase_failed("command_failed")
+        elif standalone and not PROGRESS._phase_events_seen:
+            PROGRESS.phase_started(command_name, {})
+            if ok:
+                PROGRESS.phase_done({})
+            else:
+                PROGRESS.phase_failed("command_failed")
+        if not PROGRESS._task_finished_emitted:
+            PROGRESS.task_finished(ok, None if ok else "command_failed")
+        PROGRESS.set_event_writer(None)
+        capsule.close()
+
+
+class CapsuleProcess:
+    """Handle for the detached capsule renderer process."""
+
+    def __init__(self, process, writer):
+        self.process = process
+        self.writer = writer
+
+    def close(self):
+        try:
+            self.writer.close()
+        except OSError:
+            pass
+
+
+def _capsule_argv(command_name, workspace, item, extra=None):
+    helper = Path(__file__).resolve().parent / "pbi_capsule.py"
+    if not helper.is_file():
+        return None
+    control_id = control_id_for(command_name, workspace, item, os.getpid())
+    argv = [
+        sys.executable, str(helper), "--control-id", control_id,
+        "--command", command_name,
+    ]
+    if workspace:
+        argv += ["--workspace", str(workspace)]
+    if item:
+        argv += ["--item", str(item)]
+    return argv + list(extra or [])
+
+
+def _capsule_log(control_id):
+    try:
+        CONTROL_DIR.mkdir(parents=True, exist_ok=True)
+        return open(CONTROL_DIR / (control_id + ".log"), "ab")
+    except OSError:
+        return subprocess.DEVNULL
+
+
+def start_capsule_process(command_name, workspace=None, item=None):
+    """Launch the capsule helper; returns None when it cannot run."""
+    if sys.platform != "darwin" or AppKit is None:
+        return None
+    if not macos_display_session_ready():
+        return None
+    argv = _capsule_argv(command_name, workspace, item, ["--read-fd", "PLACEHOLDER"])
+    if argv is None:
+        return None
+    read_fd, write_fd = os.pipe()
+    argv[argv.index("PLACEHOLDER")] = str(read_fd)
+    control_id = control_id_for(command_name, workspace, item, os.getpid())
+    log = _capsule_log(control_id)
+    try:
+        process = subprocess.Popen(
+            argv, pass_fds=(read_fd,),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=log,
+            start_new_session=True,
+        )
+    except OSError:
+        os.close(read_fd)
+        os.close(write_fd)
+        if log is not subprocess.DEVNULL:
+            log.close()
+        return None
+    os.close(read_fd)
+    if log is not subprocess.DEVNULL:
+        log.close()
+    return CapsuleProcess(process, os.fdopen(write_fd, "w"))
+
+
+def launch_capsule_replay(events_path):
+    """Start a detached capsule that replays a saved task-events.json."""
+    if sys.platform != "darwin" or AppKit is None:
+        return False
+    if not macos_display_session_ready():
+        return False
+    argv = _capsule_argv("replay", None, None, ["--replay", str(path(events_path))])
+    if argv is None:
+        return False
+    log = _capsule_log("replay")
+    try:
+        subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=log, start_new_session=True)
+        return True
+    except OSError:
+        return False
+    finally:
+        if log is not subprocess.DEVNULL:
+            log.close()
+
+
+def _capsule_command(args):
+    if args.replay:
+        target = path(args.replay)
+        return {"ok": launch_capsule_replay(target), "replay": str(target)}
+    if not args.phase:
+        return {"ok": False, "reason": "phase_required"}
+    matches = []
+    for meta in iter_controls():
+        if (args.workspace and meta.get("workspace")
+                and path(meta["workspace"]) != path(args.workspace)):
+            continue
+        if args.item and meta.get("item") and meta["item"] != args.item:
+            continue
+        if args.command_filter and meta.get("command") != args.command_filter:
+            continue
+        matches.append(meta)
+    if not matches:
+        return {"ok": False, "reason": "no_active_capsule"}
+    control = Path(matches[-1]["control"])
+    event = {"event": "toggle_phase", "phase": args.phase, "time": now()}
+    try:
+        with open(control, "a", encoding="utf-8") as stream:
+            stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        return {"ok": False, "reason": str(exc)}
+    return {"ok": True, "phase": args.phase, "control": str(control)}
+
+
+def _execute_command(args):
+    if args.command == "run":
+        changes = None
+        if getattr(args, "mcp_changes", None):
+            changes = json.loads(Path(args.mcp_changes).read_text(encoding="utf-8-sig"))
+        round_inputs = None
+        if getattr(args, "round_inputs", None):
+            round_inputs = {
+                int(k): path(v)
+                for k, v in json.loads(Path(args.round_inputs).read_text(encoding="utf-8-sig")).items()
+            }
+        return run_task(
+            args.project, args.materials, args.workspace, args.item, args.title,
+            args.actual, args.baseline, args.key, args.metric,
+            args.tolerance, args.scope,
+            max_rounds=args.max_rounds, mcp_changes=changes, round_inputs=round_inputs,
+            pbip=getattr(args, "pbip", None),
+        )
+    if args.command == "init":
+        return init(args.project, args.materials, args.workspace, args.pbip)
+    if args.command == "refresh":
+        return refresh(args.workspace, status_only=args.status)
+    if args.command == "new":
+        return new_item(args.workspace, args.item, args.title)
+    if args.command == "context":
+        return context(
+            args.workspace, args.item, args.terms,
+            extra_glossary=args.glossary,
+        )
+    if args.command == "validate":
+        return validate_item(args.workspace, args.item)
+    if args.command == "diff-inventory":
+        return run_diff_inventory(args.workspace, baseline_path=args.baseline)
+    return reconcile(
+        args.workspace, args.item, args.actual, args.baseline,
+        args.key, args.metric, args.tolerance, args.scope,
+        ignore_totals=args.ignore_totals,
+        rel_tolerance=args.rel_tolerance,
+        blank_key_as=args.blank_key_as,
+        clean_numeric=args.clean_numeric,
+    )
+
+
+def run_task(
+    project, materials, workspace, item, title,
+    actual, baseline, keys, metrics, tolerance, scope,
+    max_rounds=3, mcp_changes=None, ignore_totals=False,
+    round_inputs=None, pbip=None,
+):
+    """Orchestrate init -> refresh -> mcp -> check (+visual) with rounds.
+
+    Rounds: when `check` fails, the loop re-enters `mcp` (changes supplied by
+    the caller for the new round) and re-checks; completed phases are reused
+    without re-running. Every phase emits ProgressBus events; the whole run
+    writes a task-events.json next to the work item for the capsule UI.
+    """
+    PROGRESS.set_event_sink([])
+    folder = item_dir(workspace, item)
+    item_title = title
+    if (folder / "item.json").is_file():
+        try:
+            item_title = read_json(folder / "item.json").get("title") or title
+        except (OSError, ValueError):
+            item_title = title
+    PROGRESS.task_started("pbi-task", workspace, item, title=item_title)
+    try:
+        exists = (workspace / "workspace.json").is_file()
+        PROGRESS.phase_started("init", {
+            "project": str(project), "materials": str(materials),
+            "mode": "reuse_existing" if exists else "create_new",
+        })
+        if exists:
+            config(workspace)  # reject a foreign/corrupt workspace before refresh
+        else:
+            init(project, materials, workspace, pbip)
+        if not (folder / "item.json").exists():
+            new_item(workspace, item, title)
+        PROGRESS.set_events_path(folder / "task-events.json")
+        _emit_plan(folder)
+        plan = _load_plan(folder)
+        PROGRESS.phase_done({
+            "workspace": str(workspace), "item": item,
+            "mode": "reuse_existing" if exists else "create_new",
+        })
+
+        PROGRESS.phase_started("refresh", {})
+        refresh_result = refresh(workspace)
+        PROGRESS.phase_done({
+            "counters": {
+                key: refresh_result.get(key)
+                for key in ("discovered", "scanned", "reused", "processed", "removed")
+                if refresh_result.get(key) is not None
+            },
+            "broken_references": _count_broken_references(workspace),
+        })
+
+        round_num = 0
+        check_result = None
+        while True:
+            round_num += 1
+            if round_num > 1:
+                PROGRESS.round_started(round_num)
+            if round_num > max_rounds:
+                PROGRESS.phase_failed("max rounds reached", {"max_rounds": max_rounds})
+                PROGRESS.task_finished(False, "max_rounds_reached")
+                _write_task_events(workspace, item, "max_rounds_reached")
+                return {"ok": False, "reason": "max_rounds_reached", "rounds": round_num}
+
+            changes = (
+                (mcp_changes or {}).get(str(round_num))
+                or (mcp_changes or {}).get(round_num)
+            ) if mcp_changes else None
+            PROGRESS.phase_started("mcp", {"round": round_num, "changes": changes})
+            step_ids = []
+            for index, change in enumerate(changes or []):
+                step_id = _resolve_plan_step_id(plan, change, index)
+                step_ids.append(step_id)
+                PROGRESS.step_started(step_id, {
+                    "action": change.get("action"),
+                    "target": change.get("target"),
+                    "round": round_num,
+                })
+            if changes is None:
+                PROGRESS.phase_failed("mcp changes not provided for round " + str(round_num))
+                PROGRESS.task_finished(False, "mcp_changes_missing")
+                _write_task_events(workspace, item, "mcp_changes_missing")
+                return {"ok": False, "reason": "mcp_changes_missing", "rounds": round_num}
+            PROGRESS.phase_done({"round": round_num, "changes": changes})
+            for step_id in step_ids:
+                PROGRESS.step_done(step_id, {"round": round_num})
+
+            PROGRESS.phase_started("check", {"round": round_num, "scope": scope})
+            round_actual = (round_inputs or {}).get(round_num, actual)
+            check_result = reconcile(
+                workspace, item, round_actual, baseline, keys, metrics, tolerance, scope,
+                ignore_totals=ignore_totals,
+            )
+            status = check_result["summary"]["status"]
+            check_detail = _check_detail(
+                check_result, keys, metrics, tolerance, scope, ignore_totals)
+            if status == "pass":
+                PROGRESS.phase_done(dict(check_detail, status=status,
+                                         run=check_result["run"]))
+                break
+            PROGRESS.phase_failed(
+                "reconcile " + status,
+                dict(check_detail, status=status, run=check_result["run"]))
+
+        PROGRESS.phase_started("visual", {"mode": "manual-desktop-check"})
+        PROGRESS.phase_manual(
+            "visual_verified=false",
+            {"visual_verified": False,
+             "note": "\u89c6\u89c9\u6838\u9a8c\u5f85\u5728 Desktop \u4eba\u5de5\u786e\u8ba4"})
+        PROGRESS.task_finished(True)
+        _write_task_events(workspace, item, None)
+        return {"ok": True, "rounds": round_num, "check": check_result}
+    except Exception as exc:
+        PROGRESS.phase_failed(str(exc))
+        PROGRESS.task_finished(False, str(exc))
+        _write_task_events(workspace, item, str(exc))
+        return {"ok": False, "reason": str(exc)}
+    finally:
+        PROGRESS.set_event_sink(None)
+        PROGRESS.set_events_path(None)
+
+
+def _load_plan(folder):
+    plan_path = folder / "plan.json"
+    if not plan_path.is_file():
+        return {}
+    try:
+        return read_json(plan_path)
+    except (OSError, ValueError):
+        return {}
+
+
+def _resolve_plan_step_id(plan, change, index):
+    """Map an MCP change to the planned measure/leaf it belongs to."""
+    target = str(change.get("target") or "").strip()
+    target_key = re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "", target).lower()
+    for work_item in plan.get("work_items") or []:
+        groups = list(work_item.get("categories") or [])
+        groups += [{"steps": work_item.get("steps") or []}]
+        for group in groups:
+            for step in group.get("steps") or []:
+                step_id = str(
+                    step.get("id") or step.get("name") or step.get("target") or "")
+                names = [str(step.get(key) or "") for key in ("id", "name", "target")]
+                if target_key and any(
+                        re.sub(r"[^0-9A-Za-z\u4e00-\u9fff]+", "", name).lower().find(
+                            target_key) >= 0
+                        for name in names if name):
+                    return step_id
+    return str(change.get("id") or target or "change{}".format(index))
+
+
+def _emit_plan(folder):
+    """Read a work-item plan and emit its hierarchy as capsule events."""
+    plan = _load_plan(folder)
+    if not plan:
+        return
+    PROGRESS.goal_planned(plan)
+    for work_item in plan.get("work_items") or []:
+        PROGRESS.work_item_planned(work_item)
+        work_item_id = work_item.get("id")
+        for category in work_item.get("categories") or []:
+            payload = dict(category)
+            payload["work_item_id"] = work_item_id
+            PROGRESS.category_planned(payload)
+            for step in category.get("steps") or []:
+                item = dict(step)
+                item["work_item_id"] = work_item_id
+                item["category_id"] = category.get("id")
+                PROGRESS.step_planned(item)
+        for step in work_item.get("steps") or []:
+            item = dict(step)
+            item["work_item_id"] = work_item_id
+            PROGRESS.step_planned(item)
+
+
+def _count_broken_references(workspace):
+    """Number of broken PBIR->TMDL references in the current inventory."""
+    inventory = Path(workspace) / "index" / "powerbi" / "inventory.json"
+    if not inventory.is_file():
+        return None
+    try:
+        model = read_json(inventory)
+    except (OSError, ValueError):
+        return None
+    return sum(
+        len(report.get("broken_references", []))
+        for report in model.get("reports", [])
+    )
+
+
+def _check_detail(check_result, keys=None, metrics=None, tolerance=None,
+                  scope=None, ignore_totals=None):
+    """Detail payload for the reconcile phase: counters, scope and gap table."""
+    summary = check_result.get("summary", {})
+    total_review = bool(summary.get("totals_review_required"))
+    detail = {
+        "keys": list(keys or summary.get("keys") or []),
+        "metrics": list(metrics or summary.get("metrics") or []),
+        "scope": scope or summary.get("scope_user_asserted"),
+        "tolerance": tolerance if tolerance is not None else summary.get("tolerance"),
+        "rel_tolerance": summary.get("rel_tolerance"),
+        "ignore_totals": bool(
+            ignore_totals if ignore_totals is not None
+            else summary.get("ignore_totals")),
+        "totals_review_required": total_review,
+        "warnings": list(summary.get("warnings") or []),
+        "per_metric": summary.get("per_metric") or {},
+        "unique_keys_count": summary.get("unique_keys_count"),
+        "counts": summary.get("counts"),
+        "net_gap": summary.get("matched_net_gap"),
+        "absolute_gap": summary.get("matched_absolute_gap"),
+    }
+    if total_review and not detail["warnings"]:
+        detail["warnings"] = [
+            "汇总行已剔除，请复核 run.json 中 ignored_totals 的实际/基准样本。"]
+    run_dir = Path(check_result.get("run", ""))
+    comparison = run_dir / "comparison.json"
+    rows = []
+    if comparison.is_file():
+        try:
+            for diff in read_json(comparison):
+                rows.append({
+                    "key": " / ".join(str(k) for k in diff.get("key", [])),
+                    "metric": diff.get("metric", ""),
+                    "baseline": diff.get("baseline", ""),
+                    "actual": diff.get("actual", ""),
+                    "gap": diff.get("gap", ""),
+                    "ok": diff.get("kind") == "within_tolerance",
+                })
+        except (OSError, ValueError):
+            rows = []
+    detail["rows"] = rows
+    if run_dir.is_dir():
+        detail["run_path"] = str(run_dir / "run.json")
+        if comparison.is_file():
+            detail["comparison_path"] = str(comparison)
+    return detail
+
+
+def _write_task_events(workspace, item, failure):
+    events = PROGRESS._events or []
+    out = workspace / "work-items" / item / "task-events.json"
+    write(out, {
+        "version": VERSION, "created": now(), "failure": failure,
+        "events": events,
+    })
+
 
 def main():
     parser = argparse.ArgumentParser(description="Power BI AI Workbench v0.5")
     commands = parser.add_subparsers(dest="command", required=True)
+    run_cmd = commands.add_parser("run", help="Orchestrated task: init→refresh→MCP→check(+visual) with rounds.")
+    run_cmd.add_argument("project", type=path)
+    run_cmd.add_argument("materials", type=path)
+    run_cmd.add_argument("workspace", type=path)
+    run_cmd.add_argument("item")
+    run_cmd.add_argument("title")
+    run_cmd.add_argument("--actual", type=path, required=True)
+    run_cmd.add_argument("--baseline", type=path, required=True)
+    run_cmd.add_argument("--key", action="append", required=True)
+    run_cmd.add_argument("--metric", action="append", required=True)
+    run_cmd.add_argument("--tolerance", default="0")
+    run_cmd.add_argument("--scope", required=True)
+    run_cmd.add_argument("--max-rounds", type=int, default=3)
+    run_cmd.add_argument(
+        "--mcp-changes", type=path, default=None,
+        help="JSON file: {\"1\": [{...change...}], \"2\": [{...}]} per-round MCP change list.",
+    )
+    run_cmd.add_argument(
+        "--round-inputs", type=path, default=None,
+        help="JSON file: {\"2\": \"/path/to/actual-round2.csv\"} per-round actual input.",
+    )
+    run_cmd.add_argument(
+        "--progress", choices=("auto", "on", "off"), default="auto",
+        help="Progress display: auto (default), on (floating window), off.",
+    )
+    run_cmd.add_argument("--pbip")
     command = commands.add_parser("init")
     command.add_argument("project", type=path)
     command.add_argument("materials", type=path)
@@ -1729,6 +3165,10 @@ def main():
     for name in ("refresh", "new", "context", "reconcile", "validate", "diff-inventory"):
         command = commands.add_parser(name)
         command.add_argument("workspace", type=path)
+        command.add_argument(
+            "--progress", choices=("auto", "on", "off"), default="auto",
+            help="Progress display: auto (default), on (floating window), off.",
+        )
         if name == "refresh":
             command.add_argument(
                 "--status", action="store_true",
@@ -1771,32 +3211,52 @@ def main():
                 help="Strip common currency symbols and validate standard comma grouping.",
             )
 
+    capsule_cmd = commands.add_parser(
+        "capsule", help="Control or replay the floating progress capsule.")
+    capsule_cmd.add_argument("phase", nargs="?", help="Phase id to expand/collapse.")
+    capsule_cmd.add_argument("--workspace", type=path)
+    capsule_cmd.add_argument("--item")
+    capsule_cmd.add_argument("--task", dest="command_filter",
+                             help="Filter by originating command (e.g. run).")
+    capsule_cmd.add_argument("--replay", type=path,
+                             help="Open a saved task-events.json in a new capsule.")
+
     args = parser.parse_args()
+    if args.command == "capsule":
+        result = _capsule_command(args)
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
     try:
-        if args.command == "init":
-            result = init(args.project, args.materials, args.workspace, args.pbip)
-        elif args.command == "refresh":
-            result = refresh(args.workspace, status_only=args.status)
-        elif args.command == "new":
-            result = new_item(args.workspace, args.item, args.title)
-        elif args.command == "context":
-            result = context(
-                args.workspace, args.item, args.terms,
-                extra_glossary=args.glossary,
+        mode = resolve_progress_mode(getattr(args, "progress", "auto"))
+        if mode == "window":
+            reason = progress_window_unavailable_reason()
+            if reason is not None:
+                print(
+                    f"Progress window unavailable ({reason}); using stderr lines.",
+                    file=sys.stderr,
+                )
+                mode = "cli"
+        if mode == "window":
+            success_check = None
+            if args.command == "reconcile":
+                def success_check(result):
+                    return (
+                        isinstance(result, dict)
+                        and isinstance(result.get("summary"), dict)
+                        and result["summary"].get("status") == "pass"
+                    )
+            result = run_with_progress_window(
+                args.command, lambda: _execute_command(args),
+                success_check=success_check,
+                workspace=getattr(args, "workspace", None),
+                item=getattr(args, "item", None),
             )
-        elif args.command == "validate":
-            result = validate_item(args.workspace, args.item)
-        elif args.command == "diff-inventory":
-            result = run_diff_inventory(args.workspace, baseline_path=args.baseline)
+        elif mode == "cli":
+            PROGRESS.set_listener(make_cli_progress_listener())
+            result = _execute_command(args)
+            PROGRESS.set_listener(None)
         else:
-            result = reconcile(
-                args.workspace, args.item, args.actual, args.baseline,
-                args.key, args.metric, args.tolerance, args.scope,
-                ignore_totals=args.ignore_totals,
-                rel_tolerance=args.rel_tolerance,
-                blank_key_as=args.blank_key_as,
-                clean_numeric=args.clean_numeric,
-            )
+            result = _execute_command(args)
         print(json.dumps(result, ensure_ascii=False, indent=2))
         if args.command == "reconcile":
             ignored_totals = result["summary"].get("ignored_totals", {})
@@ -1818,6 +3278,8 @@ def main():
             return 0 if result["ok"] else 1
         if args.command == "diff-inventory":
             return 0 if result["no_new_breaks"] else 1
+        if args.command == "run":
+            return 0 if result.get("ok") else 1
         return 0
     except (OSError, ValueError, InvalidOperation) as exc:
         print(f"Error: {exc}", file=sys.stderr)
