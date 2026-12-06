@@ -1,0 +1,5 @@
+{
+  "exit_code": 2,
+  "stdout": "{\n  \"run\": \"<PATH>/work-items/REC-001/runs/RUN-<ID>\",\n  \"summary\": {\n    \"version\": 1,\n    \"created\": \"<TS>\",\n    \"status\": \"not_comparable\",\n    \"scope_user_asserted\": \"dev\",\n    \"scope_verified_by_tool\": false,\n    \"keys\": [\n      \"key\"\n    ],\n    \"metrics\": [\n      \"Metric\"\n    ],\n    \"metric\": \"Metric\",\n    \"tolerance\": \"0\",\n    \"rel_tolerance\": null,\n    \"ignore_totals\": false,\n    \"blank_key_as\": null,\n    \"clean_numeric\": false,\n    \"actual\": {\n      \"name\": \"bad.csv\",\n      \"sha256\": \"292ba853233707874c4b1fefb72e95c293f5ac5d861248fc5f3613ad775c948f\"\n    },\n    \"baseline\": {\n      \"name\": \"baseline.csv\",\n      \"sha256\": \"a0f9640b86f72d64b97a12cf393814c05dd27402b8e817c34975d42bbd98dd47\"\n    },\n    \"reason\": \"bad.csv: duplicate or missing headers.\"\n  }\n}\n",
+  "stderr": ""
+}

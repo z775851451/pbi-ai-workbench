@@ -1,0 +1,5 @@
+{
+  "exit_code": 1,
+  "stdout": "{\n  \"ok\": false,\n  \"reason\": \"phase_required\"\n}\n",
+  "stderr": ""
+}

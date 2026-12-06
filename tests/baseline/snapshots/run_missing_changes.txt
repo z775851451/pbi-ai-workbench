@@ -1,0 +1,5 @@
+{
+  "exit_code": 1,
+  "stdout": "{\n  \"ok\": false,\n  \"reason\": \"mcp_changes_missing\",\n  \"rounds\": 1\n}\n",
+  "stderr": ""
+}

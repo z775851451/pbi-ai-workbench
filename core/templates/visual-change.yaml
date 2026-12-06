@@ -1,0 +1,24 @@
+schema: pbi-workbench/template/v1
+id: visual-change
+name: 页面与视觉对象调整
+
+match:
+  task_type: [visual]
+  scope_any: [page, visual]
+  priority: 100
+
+stages:
+  scope: {required: true}
+  discover: {required: false}
+  plan: {required: true}
+  execute: {required: true}
+  verify: {required: false}
+  accept: {required: true}
+
+dod:
+  verifications: [V-REPORT-STRUCTURE]
+  evidence: [screenshot_before, screenshot_after]
+  approvals: [visual_acceptance]
+
+risk:
+  default: medium

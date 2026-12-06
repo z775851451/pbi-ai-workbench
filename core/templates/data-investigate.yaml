@@ -1,0 +1,24 @@
+schema: pbi-workbench/template/v1
+id: data-investigate
+name: 数据差异排查
+
+match:
+  task_type: [investigate]
+  scope_any: [measure, datasource]
+  priority: 100
+
+stages:
+  scope: {required: true}
+  discover: {required: true}
+  plan: {required: false}
+  execute: {required: true}
+  verify: {required: true, pack: reconcile}
+  accept: {required: true}
+
+dod:
+  verifications: [V-RECONCILE, V-ROOT-CAUSE-DOC]
+  evidence: [reconcile_report, investigation_note]
+  approvals: [spec_approval]
+
+risk:
+  default: medium

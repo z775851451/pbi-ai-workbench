@@ -10,6 +10,7 @@ import queue
 import re
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -22,6 +23,14 @@ from pathlib import Path
 from pbi_progress_model import (
     CONTROL_DIR, control_id_for, iter_controls,
 )
+
+from core import SCHEMA_VERSION as _CORE_SCHEMA_VERSION
+from core.fs import atomic_write as _core_atomic_write
+from core.fs import read_json as _core_read_json
+from core.config import load_workspace_config as _core_load_workspace_config
+from core.events import read_events as _core_read_events
+from core.plan import load_plan as _core_load_plan
+
 
 try:  # optional UI dependency; the CLI works without tkinter or a display
     import tkinter as tk
@@ -46,6 +55,9 @@ else:
     _objc = None
 
 VERSION = 1
+# M0 schema placeholder. The canonical constant lives in core/schema.py; the
+# alias keeps the v1 module surface intact for existing callers.
+SCHEMA_VERSION = _CORE_SCHEMA_VERSION
 SCANNER_VERSION = 1
 EXTRACTOR = 6
 IMAGES = {".png", ".jpg", ".jpeg", ".webp"}
@@ -98,8 +110,9 @@ class ProgressBus:
             return
         try:
             write(self._events_path, {
+                "schema_version": SCHEMA_VERSION,
                 "version": VERSION, "created": now(), "failure": failure,
-                "events": list(self._events or []),
+                "events": _core_read_events({"events": self._events or []}),
             })
         except (OSError, ValueError, TypeError):
             self._events_path = None
@@ -288,6 +301,9 @@ class ProgressBus:
 
 PROGRESS = ProgressBus()
 
+# M2 engine selection. v1 stays the default; v2 is opt-in via --engine=v2.
+_ENGINE_STATE = {"mode": "v1", "config": None}
+
 
 def report_progress(stage, done=0, total=None, message=""):
     PROGRESS.report(stage, done, total, message)
@@ -303,26 +319,12 @@ def inside(child, root):
     return child.resolve().is_relative_to(root.resolve())
 
 def read_json(file):
-    return json.loads(file.read_text(encoding="utf-8-sig"))
+    """v1-compatible alias of the core reader (BOM tolerant)."""
+    return _core_read_json(file)
 
 def write(file, data):
-    file.parent.mkdir(parents=True, exist_ok=True)
-    text = data if isinstance(data, str) else json.dumps(
-        data, ensure_ascii=False, indent=2
-    ) + "\n"
-    temp = file.with_name("." + file.name + "." + uuid.uuid4().hex + ".tmp")
-    try:
-        temp.write_text(text, encoding="utf-8")
-        for attempt in range(4):
-            try:
-                temp.replace(file)
-                break
-            except PermissionError as exc:
-                if getattr(exc, "winerror", None) != 5 or attempt == 3:
-                    raise
-                time.sleep(0.05 * (attempt + 1))
-    finally:
-        temp.unlink(missing_ok=True)
+    """v1-compatible alias of the core atomic writer."""
+    return _core_atomic_write(file, data)
 
 def fingerprint(file):
     with file.open("rb") as stream:
@@ -352,10 +354,8 @@ def files(root):
                     yield file
 
 def config(workspace):
-    cfg = read_json(workspace / "workspace.json")
-    if cfg["version"] != VERSION:
-        raise ValueError("Unsupported workspace version.")
-    return cfg
+    """v1-compatible alias of the core config loader."""
+    return _core_load_workspace_config(workspace, expected_version=VERSION)
 
 def item_dir(workspace, item):
     if not re.fullmatch(r"(REQ|CHG|BUG|REC)-[0-9]{3,}", item):
@@ -1275,6 +1275,7 @@ def init(project, materials, workspace, selected):
                    "work-items", "releases"):
         (workspace / folder).mkdir(parents=True, exist_ok=True)
     write(workspace / "workspace.json", {
+        "schema_version": SCHEMA_VERSION,
         "version": VERSION, "project": str(project),
         "materials": str(materials), "pbip": selected,
     })
@@ -1297,6 +1298,7 @@ def new_item(workspace, item, title):
     (folder / "checks").mkdir()
     (folder / "runs").mkdir()
     write(folder / "item.json", {
+        "schema_version": SCHEMA_VERSION,
         "id": item, "title": title, "status": "draft", "created": now(),
     })
     write(folder / "spec.json", dict(SPEC_TEMPLATE))
@@ -2629,9 +2631,13 @@ def resolve_progress_mode(mode):
     if mode == "off":
         return "off"
     reason = progress_window_unavailable_reason()
-    # The detached capsule renderer is macOS-only; on other platforms the
-    # stderr listener is the working path (tk is no longer used for windows).
-    ui_ready = reason is None and sys.platform == "darwin"
+    # Native panel on macOS (PyObjC) or tkinter renderer on Windows. Other
+    # platforms keep the stderr listener path.
+    if sys.platform == "win32":
+        helper = Path(__file__).resolve().parent / "pbi_capsule_win.py"
+        ui_ready = reason is None and helper.is_file()
+    else:
+        ui_ready = reason is None and sys.platform == "darwin"
     if mode == "on":
         # A forced "on" still degrades to CLI lines without a TTY: the window
         # path is only verified-stable for interactive use, and piped stdout
@@ -2724,9 +2730,53 @@ class CapsuleProcess:
             pass
 
 
-def _capsule_argv(command_name, workspace, item, extra=None):
+class _SpoolWriter:
+    """File-backed event writer for platforms without fd inheritance.
+
+    Windows cannot pass an inherited pipe fd through ``subprocess.Popen``, so
+    the detached renderer tails this JSONL file instead. The interface matches
+    the pipe writer used on macOS (``write``/``flush``/``close``).
+    """
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text("", encoding="utf-8")
+        self._stream = self.path.open("a", encoding="utf-8")
+
+    def write(self, text):
+        self._stream.write(text)
+
+    def flush(self):
+        self._stream.flush()
+
+    def close(self):
+        try:
+            self._stream.flush()
+            self._stream.close()
+        except OSError:
+            pass
+
+
+def _capsule_renderer():
+    """Return (helper_path, transport) for the current platform."""
+    if sys.platform == "win32":
+        helper = Path(__file__).resolve().parent / "pbi_capsule_win.py"
+        return (helper if helper.is_file() else None), "spool"
     helper = Path(__file__).resolve().parent / "pbi_capsule.py"
-    if not helper.is_file():
+    return (helper if helper.is_file() else None), "pipe"
+
+
+def _capsule_spool_path(control_id):
+    try:
+        return CONTROL_DIR / (control_id + ".events.jsonl")
+    except OSError:
+        return Path(tempfile.gettempdir()) / ("pbiwb-" + control_id + ".jsonl")
+
+
+def _capsule_argv(command_name, workspace, item, extra=None, helper=None):
+    helper = helper or Path(__file__).resolve().parent / "pbi_capsule.py"
+    if not Path(helper).is_file():
         return None
     control_id = control_id_for(command_name, workspace, item, os.getpid())
     argv = [
@@ -2748,11 +2798,44 @@ def _capsule_log(control_id):
         return subprocess.DEVNULL
 
 
+def _start_capsule_spool(helper, command_name, workspace=None, item=None):
+    """Windows path: detached tkinter renderer fed by a JSONL spool file."""
+    control_id = control_id_for(command_name, workspace, item, os.getpid())
+    spool = _capsule_spool_path(control_id)
+    argv = _capsule_argv(
+        command_name, workspace, item, ["--spool", str(spool)], helper=helper)
+    if argv is None:
+        return None
+    log = _capsule_log(control_id)
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | \
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    writer = None
+    try:
+        writer = _SpoolWriter(spool)
+        subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=log, creationflags=creationflags, close_fds=True)
+    except OSError:
+        if writer is not None:
+            writer.close()
+        if log is not subprocess.DEVNULL:
+            log.close()
+        return None
+    if log is not subprocess.DEVNULL:
+        log.close()
+    return CapsuleProcess(None, writer)
+
+
 def start_capsule_process(command_name, workspace=None, item=None):
     """Launch the capsule helper; returns None when it cannot run."""
-    if sys.platform != "darwin" or AppKit is None:
+    helper, transport = _capsule_renderer()
+    if helper is None:
         return None
-    if not macos_display_session_ready():
+    if transport == "spool":
+        return _start_capsule_spool(helper, command_name, workspace, item)
+    if AppKit is None or not macos_display_session_ready():
         return None
     argv = _capsule_argv(command_name, workspace, item, ["--read-fd", "PLACEHOLDER"])
     if argv is None:
@@ -2783,9 +2866,31 @@ def start_capsule_process(command_name, workspace=None, item=None):
 
 def launch_capsule_replay(events_path):
     """Start a detached capsule that replays a saved task-events.json."""
-    if sys.platform != "darwin" or AppKit is None:
+    helper, transport = _capsule_renderer()
+    if helper is None:
         return False
-    if not macos_display_session_ready():
+    if transport == "spool":
+        argv = _capsule_argv(
+            "replay", None, None, ["--replay", str(path(events_path))],
+            helper=helper)
+        if argv is None:
+            return False
+        log = _capsule_log("replay")
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | \
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=log, creationflags=creationflags, close_fds=True)
+            return True
+        except OSError:
+            return False
+        finally:
+            if log is not subprocess.DEVNULL:
+                log.close()
+    if AppKit is None or not macos_display_session_ready():
         return False
     argv = _capsule_argv("replay", None, None, ["--replay", str(path(events_path))])
     if argv is None:
@@ -2874,6 +2979,21 @@ def _execute_command(args):
     )
 
 
+def _emit_v2_stage(stage, kind, detail=None):
+    """Emit a six-stage event with dual stage/phase fields (M2, v2 only)."""
+    payload = {
+        "event": "phase_" + kind if kind != "manual" else "phase_manual",
+        "stage": stage,
+        "phase": stage,
+        "round": PROGRESS._round,
+        "detail": dict(detail or {}, stage=stage),
+        "time": now(),
+    }
+    if kind == "manual":
+        payload["reason"] = "visual_verified=false"
+    PROGRESS._emit(payload)
+
+
 def run_task(
     project, materials, workspace, item, title,
     actual, baseline, keys, metrics, tolerance, scope,
@@ -2896,6 +3016,8 @@ def run_task(
         except (OSError, ValueError):
             item_title = title
     PROGRESS.task_started("pbi-task", workspace, item, title=item_title)
+    if _ENGINE_STATE["mode"] == "v2":
+        _emit_v2_stage("scope", "started", {"mode": "light"})
     try:
         exists = (workspace / "workspace.json").is_file()
         PROGRESS.phase_started("init", {
@@ -2926,6 +3048,10 @@ def run_task(
             },
             "broken_references": _count_broken_references(workspace),
         })
+        if _ENGINE_STATE["mode"] == "v2":
+            _emit_v2_stage("scope", "done", {})
+            _emit_v2_stage("plan", "started", {"mode": "template"})
+            _emit_v2_stage("plan", "done", {})
 
         round_num = 0
         check_result = None
@@ -2984,6 +3110,8 @@ def run_task(
             "visual_verified=false",
             {"visual_verified": False,
              "note": "\u89c6\u89c9\u6838\u9a8c\u5f85\u5728 Desktop \u4eba\u5de5\u786e\u8ba4"})
+        if _ENGINE_STATE["mode"] == "v2":
+            _emit_v2_stage("accept", "manual", {"visual_verified": False})
         PROGRESS.task_finished(True)
         _write_task_events(workspace, item, None)
         return {"ok": True, "rounds": round_num, "check": check_result}
@@ -2998,13 +3126,8 @@ def run_task(
 
 
 def _load_plan(folder):
-    plan_path = folder / "plan.json"
-    if not plan_path.is_file():
-        return {}
-    try:
-        return read_json(plan_path)
-    except (OSError, ValueError):
-        return {}
+    """v1-compatible alias of the core plan loader."""
+    return _core_load_plan(folder)
 
 
 def _resolve_plan_step_id(plan, change, index):
@@ -3119,13 +3242,16 @@ def _write_task_events(workspace, item, failure):
     events = PROGRESS._events or []
     out = workspace / "work-items" / item / "task-events.json"
     write(out, {
+        "schema_version": SCHEMA_VERSION,
         "version": VERSION, "created": now(), "failure": failure,
-        "events": events,
+        "events": _core_read_events({"events": events}),
     })
 
 
 def main():
     parser = argparse.ArgumentParser(description="Power BI AI Workbench v0.5")
+    parser.add_argument("--engine", choices=("v1", "v2"), default="v1",
+                        help="Execution engine (M2): v2 enables the six-stage model.")
     commands = parser.add_subparsers(dest="command", required=True)
     run_cmd = commands.add_parser("run", help="Orchestrated task: init→refresh→MCP→check(+visual) with rounds.")
     run_cmd.add_argument("project", type=path)
@@ -3222,6 +3348,14 @@ def main():
                              help="Open a saved task-events.json in a new capsule.")
 
     args = parser.parse_args()
+    if getattr(args, "engine", "v1") == "v2":
+        try:
+            from core.workbench import load_workbench_config as _load_wb
+            _ENGINE_STATE["mode"] = "v2"
+            _ENGINE_STATE["config"] = _load_wb(getattr(args, "workspace", None) or ".")
+        except (OSError, ValueError) as exc:
+            print("Error: v2 engine config: %s" % exc, file=sys.stderr)
+            return 3
     if args.command == "capsule":
         result = _capsule_command(args)
         print(json.dumps(result, ensure_ascii=False, indent=2))

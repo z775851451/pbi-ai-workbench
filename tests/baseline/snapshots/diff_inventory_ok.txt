@@ -1,0 +1,5 @@
+{
+  "exit_code": 0,
+  "stdout": "{\n  \"old_count\": 4,\n  \"new_count\": 4,\n  \"added\": [],\n  \"resolved\": [],\n  \"no_new_breaks\": true,\n  \"baseline\": \"<PATH>\",\n  \"current\": \"<PATH>/index/powerbi/inventory.json\",\n  \"project\": \"<PATH>/project\"\n}\n",
+  "stderr": ""
+}

@@ -1,0 +1,5 @@
+{
+  "exit_code": 1,
+  "stdout": "{\n  \"item\": \"REC-001\",\n  \"title\": \"Baseline item\",\n  \"status\": \"draft\",\n  \"schema_version\": 1,\n  \"files\": {\n    \"spec.json\": {\n      \"file\": \"spec.json\",\n      \"exists\": true,\n      \"errors\": [\n        \"JSON parse error: Expecting property name enclosed in double quotes: line 1 column 2 (char 1)\"\n      ],\n      \"warnings\": [],\n      \"ok\": false\n    },\n    \"decisions.json\": {\n      \"file\": \"decisions.json\",\n      \"exists\": true,\n      \"errors\": [],\n      \"warnings\": [],\n      \"ok\": true\n    }\n  },\n  \"ok\": false\n}\n",
+  "stderr": ""
+}

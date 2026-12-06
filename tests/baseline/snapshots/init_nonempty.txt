@@ -1,0 +1,5 @@
+{
+  "exit_code": 2,
+  "stdout": "",
+  "stderr": "Error: Use an empty workspace for init, or refresh an existing one.\n"
+}

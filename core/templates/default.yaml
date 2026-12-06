@@ -1,0 +1,24 @@
+schema: pbi-workbench/template/v1
+id: default
+name: 默认任务
+
+match:
+  task_type: [change, feature, fix, refactor, investigate, visual]
+  scope_any: [model, measure, relationship, page, visual, datasource, report]
+  priority: 0
+
+stages:
+  scope: {required: true, mode: light}
+  discover: {required: true}
+  plan: {required: false}
+  execute: {required: true}
+  verify: {required: true}
+  accept: {required_when: [affects_visual]}
+
+dod:
+  verifications: [V-SPEC-VALID]
+  evidence: [change_record]
+  approvals: []
+
+risk:
+  default: medium

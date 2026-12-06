@@ -1,0 +1,24 @@
+"""PBI Workbench core layer (M1).
+
+L3 in the architecture: document schema, atomic persistence, event envelope
+primitives and plan validation interfaces. No UI, no PBIP parsing, no DAX.
+"""
+from .schema import DOCUMENT_KINDS, SCHEMA_VERSION, is_supported
+from .fs import atomic_write, read_json
+from .config import load_workspace_config, schema_version_of
+from .events import EVENT_TYPES, envelope, fold_events, read_events
+from .plan import validate_plan, plan_document, load_plan
+from .stages import STAGE_ORDER, STAGE_GOALS, required_stages, validate_order
+from .templates import match_template, load_template, list_templates, template_dod
+from .workbench import load_workbench_config, v2_enabled
+
+__all__ = [
+    "SCHEMA_VERSION", "DOCUMENT_KINDS", "is_supported",
+    "atomic_write", "read_json",
+    "load_workspace_config", "schema_version_of",
+    "EVENT_TYPES", "envelope", "fold_events", "read_events",
+    "validate_plan", "plan_document", "load_plan",
+    "STAGE_ORDER", "STAGE_GOALS", "required_stages", "validate_order",
+    "match_template", "load_template", "list_templates", "template_dod",
+    "load_workbench_config", "v2_enabled",
+]

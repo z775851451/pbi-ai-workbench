@@ -1,0 +1,5 @@
+{
+  "exit_code": 2,
+  "stdout": "",
+  "stderr": "Error: Baseline inventory not found: <PATH>/absent.json. Copy a known-good inventory.json to inventory.baseline.json first, or pass an explicit baseline path.\n"
+}

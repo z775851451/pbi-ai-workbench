@@ -1,0 +1,5 @@
+{
+  "exit_code": 0,
+  "stdout": "{\n  \"item\": \"REC-002\",\n  \"path\": \"<PATH>/work-items/REC-002\"\n}\n",
+  "stderr": ""
+}

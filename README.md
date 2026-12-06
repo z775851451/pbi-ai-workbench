@@ -124,7 +124,12 @@ python -X utf8 pbi_workbench.py refresh "<workspace_dir>"
 - `auto`：终端交互运行（TTY）时弹出右上角浮窗（阶段树 + 进度条 + 计数 + 耗时）；stdout 被重定向（脚本/CI/Agent 调用）时改为 stderr 单行进度输出，stdout 保持纯 JSON。
 - `on` / `off`：强制开窗 / 关闭全部进度输出；无 TTY 时仍降级为 stderr 进度行。
 
-macOS 上浮窗由独立进程 `pbi_capsule.py` 渲染：CLI 发完事件即退出，浮窗继续驻留，可拖动、点击展开详情、Esc 关闭、⌘C 复制摘要。浮窗默认**手动关闭**，不再自动退出，以便查看总耗时；如需自动关闭，设置 `PBI_CAPSULE_AUTOCLOSE=<秒>`（默认 `0`）。Title 取工作项 `item.json` 的 `id + title`。耗时在任务结束时冻结，人工核验阶段显示琥珀色 ◌ 而不是绿色 ✓。窗口需要 PyObjC，缺失时降级为 stderr 行，不影响命令本身。
+浮窗由**独立进程**渲染，CLI 发完事件即退出，浮窗继续驻留，可点击展开详情、Esc 关闭、复制摘要（macOS ⌘C / Windows Ctrl+C）。浮窗默认**手动关闭**，以便查看总耗时。Title 取工作项 `item.json` 的 `id + title`，耗时在任务结束时冻结，人工核验阶段显示琥珀色 ◌ 而不是绿色 ✓。
+
+- **macOS**：`pbi_capsule.py`（PyObjC NSPanel，可拖动），事件走继承管道。需要 PyObjC，缺失时降级 stderr 行。
+- **Windows**：`pbi_capsule_win.py`（tkinter，右上角置顶），事件走 JSONL spool 文件（Windows 无法可靠继承 fd）。标准 Windows Python 自带 tkinter；缺失时同样降级 stderr 行。
+
+两者共用 `pbi_progress_model.py` 的状态语义与控制通道，`capsule` 命令的远程展开/回放在两个平台一致。
 
 ### 编排运行 (`run`)
 
@@ -140,6 +145,8 @@ python -X utf8 pbi_workbench.py run "<project_dir>" "<materials_dir>" "<workspac
 `changes.json` 形如 `{"1": [{"action": "modify", "target": "..."}], "2": [...]}`；
 `round-inputs.json` 形如 `{"2": "/path/to/actual-round2.csv"}`。
 MCP 变更是调用方登记的声明，**不代表工具已实测模型**；视觉核验需要人工在 Desktop 完成。生命周期事件实时落盘在 `work-items/<ITEM_ID>/task-events.json`（`phase_progress` 仅在结束写入）。若该目录存在 `plan.json`，CLI 会读取其中的工作项/门类/度量值计划并向浮窗推送计划与步骤事件；MCP 变更会按目标名称映射到计划中的度量值叶子。工作区已存在时 `run` 复用并 `refresh`，不会重复 `init`。
+
+**六阶段引擎（M2，可选）**：默认仍是 v1 五阶段；加 `--engine v2`（放在子命令前，如 `pbi_workbench.py --engine v2 run ...`）启用 `scope/discover/plan/execute/verify/accept` 六阶段事件，并在事件里双写 `stage` 与 `phase`。项目级配置放 `<workspace>/workbench.yaml`（schema `pbi-workbench/project/v1`），任务模板放 `core/templates/*.yaml`；未配置时用内置默认，v1 命令输出不受影响。
 
 ### 浮窗控制与回放 (`capsule`)
 

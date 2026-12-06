@@ -1,0 +1,36 @@
+{
+  "top_keys": [
+    "created",
+    "events",
+    "failure",
+    "schema_version",
+    "version"
+  ],
+  "version": 1,
+  "event_sequence": [
+    "task_started",
+    "phase_started",
+    "goal_planned",
+    "work_item_planned",
+    "category_planned",
+    "step_planned",
+    "phase_done",
+    "phase_started",
+    "phase_done",
+    "phase_started",
+    "step_started",
+    "phase_done",
+    "step_done",
+    "phase_started",
+    "phase_done",
+    "phase_started",
+    "phase_manual",
+    "task_finished"
+  ],
+  "manual_phases": [
+    "visual"
+  ],
+  "task_finished_ok": [
+    true
+  ]
+}

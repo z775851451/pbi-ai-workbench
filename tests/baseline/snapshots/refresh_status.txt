@@ -1,0 +1,5 @@
+{
+  "exit_code": 0,
+  "stdout": "{\n  \"mode\": \"status_only\",\n  \"needs_refresh\": false,\n  \"discovered\": 0,\n  \"unchanged\": 0,\n  \"new_files\": [],\n  \"modified_files\": [],\n  \"removed_files\": [],\n  \"git_status\": {\n    \"tracked\": false\n  },\n  \"desktop_status\": {\n    \"status\": \"not_running\",\n    \"desktop_running\": false,\n    \"process_count\": 0,\n    \"window_titles\": [],\n    \"local_pbi_dirs\": [],\n    \"advisory_only\": true,\n    \"warning\": null\n  }\n}\n",
+  "stderr": ""
+}

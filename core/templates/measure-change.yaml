@@ -1,0 +1,39 @@
+schema: pbi-workbench/template/v1
+id: measure-change
+name: 度量新增/修改
+
+match:
+  task_type: [feature, change, fix]
+  scope_any: [measure]
+  priority: 100
+
+stages:
+  scope: {required: true, mode: standard}
+  discover: {required: true}
+  plan: {required: true}
+  execute: {required: true}
+  verify: {required: true, pack: measure}
+  accept: {required_when: [affects_visual]}
+
+plan:
+  skeleton:
+    - stage: execute
+      categories:
+        - id: C01
+          root: "{domain}"
+          name: "{domain} Base"
+          steps:
+            - id: M001
+              name: "{table}[{measure}]"
+              action: "{action}"
+              description: "{business_definition}"
+              verify: [V-MEASURE-EXISTS, V-MEASURE-HASH, V-RECONCILE]
+              evidence_required: [change_record, reconcile_report]
+
+dod:
+  verifications: [V-MEASURE-EXISTS, V-MEASURE-HASH, V-RECONCILE]
+  evidence: [change_record, reconcile_report]
+  approvals: [visual_acceptance]
+
+risk:
+  default: medium

@@ -1,0 +1,5 @@
+{
+  "exit_code": 3,
+  "stdout": "{\n  \"run\": \"<PATH>/work-items/REC-001/runs/RUN-<ID>\",\n  \"summary\": {\n    \"version\": 1,\n    \"created\": \"<TS>\",\n    \"status\": \"error\",\n    \"scope_user_asserted\": \"dev\",\n    \"scope_verified_by_tool\": false,\n    \"keys\": [\n      \"key\"\n    ],\n    \"metrics\": [\n      \"Metric\"\n    ],\n    \"metric\": \"Metric\",\n    \"tolerance\": \"0\",\n    \"rel_tolerance\": null,\n    \"ignore_totals\": false,\n    \"blank_key_as\": null,\n    \"clean_numeric\": false,\n    \"reason\": \"Input file not found: <PATH>/missing.csv\"\n  }\n}\n",
+  "stderr": ""
+}

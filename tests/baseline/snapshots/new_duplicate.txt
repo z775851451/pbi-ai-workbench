@@ -1,0 +1,5 @@
+{
+  "exit_code": 2,
+  "stdout": "",
+  "stderr": "Error: [Errno 17] File exists: '<PATH>/work-items/REC-001'\n"
+}

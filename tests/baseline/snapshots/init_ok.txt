@@ -1,0 +1,5 @@
+{
+  "exit_code": 0,
+  "stdout": "{\n  \"discovered\": 0,\n  \"scanned\": 0,\n  \"reused\": 0,\n  \"processed\": 0,\n  \"removed\": 0,\n  \"status_counts\": {},\n  \"project_warnings\": [\n    \"Broken PBIR->TMDL references in Mini.Report: 4 (see inventory.json).\"\n  ],\n  \"git_status\": {\n    \"tracked\": false\n  },\n  \"desktop_status\": {\n    \"status\": \"not_running\",\n    \"desktop_running\": false,\n    \"process_count\": 0,\n    \"window_titles\": [],\n    \"local_pbi_dirs\": [],\n    \"advisory_only\": true,\n    \"warning\": null\n  },\n  \"materials_to_review\": {},\n  \"material_details\": {}\n}\n",
+  "stderr": "\n[扫描 PBIP] 1 PBIP artifact: Mini.Report\n[扫描 PBIP] 1/5 TMDL tables: DateTable.tmdl\n[扫描 PBIP] 2/5 TMDL tables: FieldParams.tmdl\n[扫描 PBIP] 3/5 TMDL tables: Sales.tmdl\n[扫描 PBIP] 1/1 Pages: p1 (Mini.Report)\n[扫描 PBIP] 1 PBIP artifact: Mini.Report\n[扫描 PBIP] 1/5 TMDL tables: DateTable.tmdl\n[扫描 PBIP] 2/5 TMDL tables: FieldParams.tmdl\n[扫描 PBIP] 3/5 TMDL tables: Sales.tmdl\n[扫描 PBIP] 1/1 Pages: p1 (Mini.Report)"
+}

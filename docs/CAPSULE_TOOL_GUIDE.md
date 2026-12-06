@@ -11,7 +11,7 @@
 
 ## 1. 工具定位
 
-Workbench 把**只读侦察、契约管理、确定性对账**交给 CLI，把**任务进度可视化**交给独立的 macOS 胶囊浮窗。
+Workbench 把**只读侦察、契约管理、确定性对账**交给 CLI，把**任务进度可视化**交给独立的胶囊浮窗（macOS 用 PyObjC NSPanel，Windows 用 tkinter）。
 
 - **Work Item 是稳定锚点**：`work-items/<ID>/` 承接目标、契约、证据与事件，防止 Agent 执行漂移。
 - **胶囊是状态呈现层**：读取 Work Item 的计划与事件，逐层展示阶段、工作项、门类、度量值叶子。
@@ -28,8 +28,8 @@ Workbench 把**只读侦察、契约管理、确定性对账**交给 CLI，把**
 | `refresh --status` 只读检查 | [已实现] | 报告材料新增/修改/移除、Git 状态与 Desktop 提示 |
 | `new / context / validate / reconcile / diff-inventory` | [已实现] | 工作项、证据检索、契约校验、CSV 对账、断链基线对比 |
 | `run` 编排运行 | [已实现] | init/refresh → MCP → check → visual，失败按轮次重试；工作区已存在时复用并 `refresh`，失败返回 1 |
-| 胶囊基础渲染 | [已实现] | 5 阶段树、耗时冻结、多轮历史、人工步骤 `◌`、展开详情、Esc/⌘C、回放、远程展开 |
-| 事件实时推胶囊 | [已实现] | ProgressBus 通过管道实时推事件；生命周期事件实时落盘到 `task-events.json`，`phase_progress` 仅在结束写入 |
+| 胶囊基础渲染 | [已实现] | 5 阶段树、耗时冻结、多轮历史、人工步骤 `◌`、展开详情、Esc / 复制摘要、回放、远程展开；macOS PyObjC + Windows tkinter 双渲染器 |
+| 事件实时推胶囊 | [已实现] | macOS 走继承管道，Windows 走 JSONL spool 文件；生命周期事件实时落盘到 `task-events.json`，`phase_progress` 仅在结束写入 |
 | Work Item 作为标题与目标 | [已实现] | Title 取 `item.json` 的 `id + title`（不可变锚点），workspace 降为副标题 |
 | 分层 work items 与 `plan.json` | [已实现读取，规划生成] | CLI 读取 `plan.json` 并推送工作项/门类/度量值计划事件；计划文件由 Agent/Skill 写入 |
 | `step_*` 事件与实时落盘 | [已实现] | MCP 变更按目标名称映射到计划叶子并推 `step_started/done`；生命周期事件实时落盘，`phase_progress` 仅在结束写入 |
@@ -183,7 +183,7 @@ python -X utf8 pbi_workbench.py capsule --replay "<workspace>/work-items/REC-001
 
 | 问题 | 原因 | 处理 |
 |---|---|---|
-| 胶囊不弹出 | 非 TTY、无 PyObjC、无 GUI 会话 | 自动降级 stderr 行；检查环境与 `--progress` |
+| 胶囊不弹出 | 非 TTY、缺 GUI 依赖（macOS 无 PyObjC / Windows 无 tkinter）、无 GUI 会话 | 自动降级 stderr 行；检查环境与 `--progress` |
 | `init` 报错"非空目录" | 工作区已存在 | 改走 `refresh`，不要重复 init |
 | `run` 报"Use an empty workspace" | 旧版本无条件 init；当前已修复 | 已存在工作区会 `refresh` 并透传 `--pbip`；若仍报错检查 `workspace.json` |
 | 标题不是 Work Item | 旧版本 Title 固定 | 当前取 `item.json` 的 `id + title`；标题不可变，改标题需改 item |
