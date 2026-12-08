@@ -1,4 +1,7 @@
-# PBI AI Workbench · 胶囊工具说明书（最终版）
+# PBI AI Workbench · 胶囊工具说明书（历史架构参考）
+
+> 当前执行规则以 [仓库工作流](../Skills/pbi-dev-workflow/SKILL.md) 为准，任务模式、停止与事件回执见 [任务运行说明](TASK_RUNTIME.md)。
+> 下文保留早期架构与设计记录，不是当前操作手册。Windows 当前使用 Qt Hub，模型阶段使用 model，mcp 仅兼容别名。旧文中“Workbench 不写模型”“固定五阶段”“非 TTY 不弹窗”等叙述已过时，不可据此执行任务。
 
 > 适用对象：Power BI / DAX 开发者、调用 Workbench 的 Agent、运维与协作方。
 > 状态标记：`[已实现]` = 当前代码具备；`[规划中]` = 设计已定但未落地；`[待修正]` = 已知缺陷或冲突。

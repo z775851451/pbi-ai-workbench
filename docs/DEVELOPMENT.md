@@ -2,7 +2,7 @@
 
 > 读者：接手本项目的开发者或开发型 Agent。
 > 配套文档：`README.md`（使用上手）、`docs/CAPSULE_TOOL_GUIDE.md`（工具说明与运维视角）。
-> 本文描述**当前已实现**的行为与约定；标注 `[规划中]` 的部分是已定设计、尚未落地。
+> 本文保留早期架构参考，部分实现描述已过时。当前任务模式、停止门禁、Qt 回执及测试隔离见 [TASK_RUNTIME.md](TASK_RUNTIME.md)。执行规则仅以 [仓库工作流](../Skills/pbi-dev-workflow/SKILL.md) 为准。
 
 ## 1. 系统架构
 

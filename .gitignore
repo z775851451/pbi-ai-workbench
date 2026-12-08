@@ -4,3 +4,4 @@ __pycache__/
 .pytest_cache/
 .workbuddy/
 .DS_Store
+.agent-artifacts/

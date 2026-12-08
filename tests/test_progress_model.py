@@ -2,6 +2,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 import pbi_progress_model as pm
 
 
@@ -9,6 +11,172 @@ def event(kind, **fields):
     payload = {"event": kind}
     payload.update(fields)
     return payload
+
+
+def test_shared_phase_names_and_kind_labels():
+    assert pm.CORE_PHASE_ORDER == ["init", "refresh", "model", "check", "visual"]
+    assert pm.PHASE_ORDER == pm.CORE_PHASE_ORDER
+    assert pm.PHASE_ORDER is not pm.CORE_PHASE_ORDER
+    assert pm.OPTIONAL_PHASE_ORDER == {
+        "spec": ("after", "init"), "report": ("after", "model")}
+    assert pm.PHASE_TITLES == {
+        "init": "门禁与改前快照", "spec": "口径确认与契约",
+        "refresh": "索引与字段摸底", "model": "模型施工与 BPA",
+        "report": "报表视觉施工", "check": "对数与断链核验",
+        "visual": "渲染核验与签收",
+    }
+    assert pm.PHASE_ALIASES == {"mcp": "model"}
+    assert pm.normalize_phase("mcp") == "model"
+    assert pm.normalize_phase("model") == "model"
+    assert pm.normalize_phase("custom") == "custom"
+    assert pm.normalize_phase(None) is None
+    assert pm.KIND_LABELS == {
+        "measure": "度量", "column": "列", "calculation_group": "计算组",
+        "relationship": "关系", "table": "表", "partition": "分区/PQ",
+        "role": "RLS", "parameter": "参数", "hierarchy": "层次结构",
+        "page": "页面", "visual": "视觉对象", "filter": "筛选器",
+        "bookmark": "书签",
+    }
+    assert pm.mcp_children is pm.model_children
+
+
+@pytest.mark.parametrize("field", ["state", "status"])
+@pytest.mark.parametrize("active_phase", ["mcp", "model"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_normalize_phases_prefers_progress_to_pending(field, active_phase, reverse):
+    active = {field: "done", "id": active_phase, "name": "旧标题",
+              "elapsed": 2, "detail": {"changes": [{"target": "[GMV]"}]}}
+    pending_phase = "model" if active_phase == "mcp" else "mcp"
+    entries = [(active_phase, active), (pending_phase, {field: "pending"})]
+    raw = dict(reversed(entries) if reverse else entries)
+    saved = json.dumps(raw, ensure_ascii=False)
+    normalized = pm.normalize_phases(raw)
+    assert list(normalized) == ["model"]
+    assert normalized["model"][field] == "done"
+    assert normalized["model"]["id"] == "model"
+    assert normalized["model"]["name"] == pm.PHASE_TITLES["model"]
+    assert normalized["model"]["elapsed"] == 2
+    assert normalized["model"]["detail"]["changes"] == [{"target": "[GMV]"}]
+    assert json.dumps(raw, ensure_ascii=False) == saved
+
+
+@pytest.mark.parametrize("field", ["state", "status"])
+def test_normalize_phases_uses_latest_meaningful_entry(field):
+    for phases in ({"mcp": {field: "running"}, "model": {field: "done"}},
+                   {"model": {field: "running"}, "mcp": {field: "done"}}):
+        assert pm.normalize_phases(phases)["model"][field] == "done"
+    normalized = pm.normalize_phases({
+        "mcp": {field: "done", "updated_at": "2026-12-08T02:00:00Z",
+                "detail": {"note": "new", "changes": [1]}},
+        "model": {field: "running", "updated_at": "2026-12-08T01:00:00Z",
+                  "detail": {"note": "old", "round": 1}},
+    })
+    assert normalized["model"][field] == "done"
+    assert normalized["model"]["detail"] == {
+        "note": "new", "changes": [1], "round": 1}
+    assert pm.normalize_phases(normalized) == normalized
+
+
+def test_normalize_phases_handles_mixed_representations_and_entry_lists():
+    for raw in ({"mcp": {"state": "fail"}, "model": {"status": "pending"}},
+                {"model": {"status": "failed"}, "mcp": {"state": "pending"}}):
+        normalized = pm.normalize_phases(raw)
+        assert normalized["model"]["state"] == "fail"
+        assert normalized["model"]["status"] == "failed"
+    normalized = pm.normalize_phases([
+        {"id": "model", "status": "pending"},
+        {"id": "mcp", "status": "done"},
+        {"id": "custom", "state": "manual"},
+    ])
+    assert list(normalized) == ["model", "custom"]
+    assert normalized["model"]["id"] == "model"
+    assert normalized["model"]["status"] == "done"
+    assert pm.normalize_phases(None) == {}
+
+
+def test_effective_phase_order_only_inserts_present_optional_phases():
+    core = ["init", "refresh", "model", "check", "visual"]
+    assert pm.get_effective_phase_order({}) == core
+    assert pm.get_effective_phase_order(["mcp", "model"]) == core
+    assert pm.get_effective_phase_order({"report", "spec", "mcp"}) == [
+        "init", "spec", "refresh", "model", "report", "check", "visual"]
+    assert pm.get_effective_phase_order({"report": {"state": "pending"}}) == [
+        "init", "refresh", "model", "report", "check", "visual"]
+    assert pm.get_effective_phase_order(["custom-b", "custom-a", "custom-b"]) == (
+        core + ["custom-b", "custom-a"])
+
+
+def test_legacy_phase_replay_uses_one_canonical_phase_and_history():
+    model = pm.CapsuleModel()
+    for item in [
+        event("task_started"),
+        event("phase_planned", phase="model"),
+        event("phase_started", phase="mcp", round=1),
+        event("phase_failed", phase="mcp", round=1, reason="retry"),
+        event("phase_planned", phase="model"),
+        event("phase_started", phase="model", round=2),
+        event("phase_done", phase="mcp", round=2, elapsed_seconds=2),
+    ]:
+        model.apply(item)
+    assert model.phase_order == ["model"]
+    assert list(model.phases) == ["model"]
+    assert model.phases["model"]["state"] == "done"
+    assert set(model.history) == {("model", 1), ("model", 2)}
+    assert model.total_phases() == model.done_count() == 1
+    assert model.progress() == 1
+    assert [row["id"] for row in model.rows() if row["level"] == 0] == ["phase:model"]
+    assert "mcp" not in model.expanded
+    model.apply(event("toggle_phase", phase="mcp"))
+    assert "model" not in model.expanded
+    model.apply(event("toggle_node", node="phase:mcp"))
+    assert "model" in model.expanded
+    model.apply(event("toggle_node", node="phase:mcp/rounds"))
+    assert "phase:model/rounds" not in model.expanded
+    model.toggle_node("phase:model/rounds")
+    assert "phase:model/rounds" in model.expanded
+
+
+def test_nested_plans_normalize_without_mutating_replay_payload():
+    model = pm.CapsuleModel()
+    payload = event("work_item_planned", phase="mcp", work_item={
+        "id": "WI-1", "phase": "mcp", "categories": [{
+            "id": "C1", "root": "Sales", "phase": "mcp", "steps": [
+                {"id": "M1", "phase": "mcp", "name": "GMV"}]}],
+        "steps": [{"id": "M2", "phase": "mcp"}],
+    })
+    saved = json.dumps(payload)
+    model.apply(event("goal_planned", goal={"work_items": [payload["work_item"]]}))
+    model.apply(payload)
+    assert model.plan["work_items"][0]["phase"] == "model"
+    assert model.work_items[0]["phase"] == "model"
+    assert model.work_items[0]["categories"][0]["phase"] == "model"
+    assert model.categories[("WI-1", "C1")]["phase"] == "model"
+    assert all(step["phase"] == "model" for step in model.steps.values())
+    assert "phase:model/wi:WI-1/root:Sales" in model.expanded
+    model.toggle_node("phase:mcp/wi:WI-1")
+    model.toggle_node("phase:mcp/wi:WI-1/root:Sales/cat:C1")
+    ids = {row["id"] for row in model.rows()}
+    assert "phase:model/wi:WI-1/root:Sales/cat:C1/step:M1" in ids
+    assert all("phase:mcp" not in row_id for row_id in ids)
+    assert json.dumps(payload) == saved
+
+
+def test_optional_phases_sort_dynamically_and_absent_phases_stay_hidden():
+    model = pm.CapsuleModel()
+    for phase in reversed(pm.CORE_PHASE_ORDER):
+        model.apply(event("phase_planned", phase=phase))
+    assert model.phase_order == pm.CORE_PHASE_ORDER
+    assert len(model.rows()) == 5
+    model.apply(event("work_item_planned", work_item={
+        "id": "REPORT-1", "phase": "report", "steps": [{"id": "V1"}]}))
+    model.apply(event("phase_planned", phase="spec"))
+    model.apply(event("phase_planned", phase="custom"))
+    expected = ["init", "spec", "refresh", "model", "report", "check", "visual", "custom"]
+    assert model.phase_order == expected
+    assert model.total_phases() == 8
+    assert [row["id"] for row in model.rows() if row["level"] == 0] == [
+        "phase:" + phase for phase in expected]
+    assert model.phases["report"]["state"] == "pending"
 
 
 def test_elapsed_is_frozen_at_task_finish():
@@ -154,8 +322,9 @@ def test_work_item_title_and_plan_tree():
     model.apply(event("step_started", step_id="M002"))
     assert model.task_title() == "REC-001 · 新增 10 个度量值"
     assert "计划已确认" in model.task_subtitle()
-    assert "mcp" in model.expanded  # first planned work item's phase auto-expands
-    assert "phase:mcp/wi:WI-01" not in model.expanded  # work item stays collapsed
+    assert "model" in model.expanded  # legacy work item auto-expands canonically
+    assert "mcp" not in model.expanded
+    assert "phase:model/wi:WI-01" not in model.expanded  # work item stays collapsed
     labels = [row["label"] for row in model.rows()]
     assert "WI-01 建立 Base 基础度量" in labels
     model.toggle_node("phase:mcp/wi:WI-01")
@@ -217,6 +386,24 @@ def test_run_task_reuses_existing_workspace(tmp_path):
     init_event = next(e for e in events
                       if e["event"] == "phase_started" and e["phase"] == "init")
     assert init_event["detail"]["mode"] == "reuse_existing"
+    init_done = next(e for e in events
+                     if e["event"] == "phase_done" and e["phase"] == "init")
+    assert init_done["detail"]["summary_lines"]
+    assert any("Desktop 状态:" in line
+               for line in init_done["detail"]["summary_lines"])
+    assert any(line.startswith("Git 状态:")
+               for line in init_done["detail"]["summary_lines"])
+    assert any(line.startswith("断链基线:")
+               for line in init_done["detail"]["summary_lines"])
+    assert any(line.startswith("改前快照:")
+               for line in init_done["detail"]["summary_lines"])
+    refresh_done = next(e for e in events
+                        if e["event"] == "phase_done" and e["phase"] == "refresh")
+    refresh_lines = refresh_done["detail"]["summary_lines"]
+    assert any(line.startswith("材料索引:") for line in refresh_lines)
+    assert any(line.startswith("静态断链:") for line in refresh_lines)
+    assert any(line.startswith("口径拍板:") for line in refresh_lines)
+    assert any(line.startswith("契约校验:") for line in refresh_lines)
     assert any(e["event"] == "step_done" for e in events)
 
 

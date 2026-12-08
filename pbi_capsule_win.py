@@ -28,16 +28,16 @@ WIDTH = 340
 HEIGHT = 460
 HEADER_H = 100
 FOOTER_H = 10
-BG = "#0f1115"
-FG = "#e6e8ee"
-MUTED = "#8b93a7"
+BG = "#fcfcfe"
+FG = "#1f212b"
+MUTED = "#707585"
 TONE = {
-    "done": "#57c98a",
-    "fail": "#e05b6a",
-    "run": "#e3b341",
-    "manual": "#9b8cff",
-    "pending": MUTED,
-    "accent": "#7aa7ff",
+    "done": "#218542",
+    "fail": "#c23645",
+    "run": "#2666d1",
+    "manual": "#b87a14",
+    "pending": "#9196a6",
+    "accent": "#474c5c",
 }
 FONT = ("Consolas", 10) if sys.platform == "win32" else ("Menlo", 10)
 
@@ -49,7 +49,14 @@ def _tail(path, model, stop):
         try:
             with open(path, "r", encoding="utf-8-sig") as stream:
                 stream.seek(offset)
-                for line in stream:
+                while True:
+                    line = stream.readline()
+                    if not line:
+                        break
+                    # A writer may still be appending this JSON event. Retry
+                    # the whole line on the next poll rather than losing it.
+                    if not line.endswith("\n"):
+                        break
                     offset = stream.tell()
                     line = line.strip()
                     if not line:
@@ -77,6 +84,7 @@ class CapsuleWindow:
         self.root.configure(bg=BG)
         self.root.attributes("-topmost", True)
         self.root.overrideredirect(True)
+        self._drag_offset = None
         self._place()
         self._build()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
@@ -93,6 +101,18 @@ class CapsuleWindow:
             pass
 
     def _build(self):
+        self.chrome = tk.Frame(self.root, bg=BG)
+        self.chrome.pack(fill="x", padx=10, pady=(4, 0))
+        self.grip = tk.Label(
+            self.chrome, text="⠿", bg=BG, fg=MUTED,
+            font=("Segoe UI", 10), anchor="w", cursor="fleur")
+        self.grip.pack(side="left", fill="x", expand=True)
+        self.close_button = tk.Button(
+            self.chrome, text="×", command=lambda: self.close(),
+            bg=BG, fg=MUTED, activebackground="#e8eaf0",
+            activeforeground=FG, font=("Segoe UI", 12),
+            bd=0, highlightthickness=0, padx=4, pady=0, cursor="hand2")
+        self.close_button.pack(side="right")
         self.header = tk.Label(
             self.root, text="", bg=BG, fg=FG, font=("Segoe UI", 11, "bold"),
             anchor="w", justify="left", wraplength=WIDTH - 24)
@@ -126,6 +146,24 @@ class CapsuleWindow:
         self.footer.pack(fill="x", padx=12, pady=(0, 6))
         self.root.bind("<Escape>", lambda _e: self.close())
         self.root.bind("<Control-c>", lambda _e: self._copy_summary())
+        for widget in (self.chrome, self.grip, self.header, self.status):
+            widget.bind("<ButtonPress-1>", self._start_drag)
+            widget.bind("<B1-Motion>", self._drag)
+            widget.bind("<ButtonRelease-1>", self._end_drag)
+
+    def _start_drag(self, event):
+        self._drag_offset = (
+            event.x_root - self.root.winfo_x(),
+            event.y_root - self.root.winfo_y())
+
+    def _drag(self, event):
+        if self._drag_offset is not None:
+            dx, dy = self._drag_offset
+            self.root.geometry("%+d%+d" % (
+                event.x_root - dx, event.y_root - dy))
+
+    def _end_drag(self, _event):
+        self._drag_offset = None
 
     def _on_wheel(self, event):
         self.canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
@@ -232,6 +270,11 @@ class CapsuleWindow:
                 self.model.dirty = False
                 if self.debug:
                     sys.stderr.write("capsule tick rows=%d\n" % len(self.model.rows()))
+            # Time must continue updating between events, including while an
+            # external MCP call is running.
+            self.progress.configure(text="%d/%d · %s" % (
+                self.model.done_count(), self.model.total_phases(),
+                self.model.elapsed_text()))
         except Exception as exc:
             sys.stderr.write("capsule tick error: %s\n" % exc)
         try:

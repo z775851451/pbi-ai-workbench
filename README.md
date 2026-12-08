@@ -1,12 +1,14 @@
 # Power BI AI Workbench (v0.5)
 
-本地化、契约驱动、可审计的 Power BI（PBIP / TMDL / PBIR）AI 辅助开发工作台。它将只读侦察与确定性对账（Workbench）同模型和报表编辑器（MCP / Report Author CLI）分开，帮助降低口径漂移、跨层断链、手工对账错误及未保存工程被覆盖的风险。
+本地化、契约驱动、可审计的 Power BI（PBIP / TMDL / PBIR）AI 辅助开发工作台。它提供材料检索、静态检查、计划建档、CSV 对账，并可调用 TE2 写入度量、调用 DAX Studio 查询模型。报表编辑与 Desktop 渲染仍由相应工具完成。
+
+工作流只维护 [仓库权威技能](Skills/pbi-dev-workflow/SKILL.md)。全局同名技能是薄加载入口，不再保存独立流程。任务模式、停止与回执协议见 [任务运行说明](docs/TASK_RUNTIME.md)。
 
 ## 1. 工具职责与边界
 
 | 工具 | 职责 | 不负责 |
 |---|---|---|
-| **PBI AI Workbench (`pbi_workbench.py`)** | 材料索引、PBIP 静态血缘/断链扫描、工作项契约（`spec.json` / `decisions.json`）、CSV 确定性对账 | 不修改真实 PBIP/TMDL/PBIR，不执行 DAX，不发布到 Power BI Service |
+| **PBI AI Workbench (`pbi_workbench.py`)** | 材料索引、静态血缘/断链扫描、工作项契约、CSV 对账；通过 TE2 执行纯度量计划，通过 dscmd 查询模型 | 不编辑报表视觉对象，不发布到 Power BI Service |
 | **Power BI Authoring MCP** | 语义模型表、列、关系、度量值修改及 DAX 查询 | 不编辑 PBIR 页面和视觉对象 |
 | **Report Author CLI (`powerbi-report-author`)** | PBIR 页面、视觉对象、筛选器和格式的文件级编辑与结构校验 | 不替代语义模型运行时查询或 Desktop 渲染核验 |
 | **Power BI Desktop** | 重载 PBIP，核验实际渲染、遮挡和交互 | 不负责材料索引或批量对账 |
@@ -83,7 +85,7 @@ Stage 0 门禁 ──> Stage 1 需求证据与契约 ──> Stage 2 模型修�
 
 ### Stage 2：模型开发和对账
 
-通过 Authoring MCP 修改模型并运行 DAX 查询。MCP 的查询结果不会自动成为本地 CSV；按 `pbi-reconcile` 技能要求落盘，检查结果行数/分页和是否截断，然后执行 `reconcile`。只有确认输入中确实含汇总行时才传入 `--ignore-totals`，并检查跳过行样本。
+按用户选定的工具链修改模型和查询数据。TE2 负责模型写入、处理和 BPA，DAX Studio dscmd 负责查询与导出；不能因 MCP 可用而静默切换。内置 TE2 执行器仅支持纯度量，混合对象使用独立可复核脚本。检查导出行数、分页和截断后执行 `reconcile`。仅确认输入确实含汇总行时使用 `--ignore-totals`。收尾重建契约必须使用 `apply-plan --model-engine manual`，避免重复写入。
 
 ### Stage 3：报表编辑和跨层检查
 
@@ -119,15 +121,31 @@ python -X utf8 pbi_workbench.py refresh "<workspace_dir>"
 
 ### 进度显示 (`--progress`)
 
-`run/init/refresh/new/context/reconcile/validate/diff-inventory` 支持 `--progress auto|on|off`（默认 `auto`）：
+`run/refresh/new/context/reconcile/validate/diff-inventory/apply-plan/probe-values/run-dax` 支持 `--progress auto|on|off`。
 
-- `auto`：终端交互运行（TTY）时弹出右上角浮窗（阶段树 + 进度条 + 计数 + 耗时）；stdout 被重定向（脚本/CI/Agent 调用）时改为 stderr 单行进度输出，stdout 保持纯 JSON。
-- `on` / `off`：强制开窗 / 关闭全部进度输出；无 TTY 时仍降级为 stderr 进度行。
+`new/context/validate/probe-values/run-dax/apply-plan` 默认 `off`，其他命令默认 `auto`。`refresh` 或 `diff-inventory` 带 `--item` 时强制使用 `off`，即使显式传入 `--progress on` 也不创建副浮窗，结果仍正常汇报到主胶囊。
+
+- `auto`：图形环境可用时弹出右上角浮窗（阶段树 + 进度条 + 计数 + 耗时），手动命令与 Agent 调用同等处理，不要求交互式终端；stdout 保持纯 JSON。
+- `on`：同样尝试开窗，不因 stdout 被捕获或重定向而降级。图形依赖缺失或启动失败时才回退为 stderr 进度行。
+- `off`：关闭全部进度输出，适用于不需要浮窗的后台任务和 CI。
 
 浮窗由**独立进程**渲染，CLI 发完事件即退出，浮窗继续驻留，可点击展开详情、Esc 关闭、复制摘要（macOS ⌘C / Windows Ctrl+C）。浮窗默认**手动关闭**，以便查看总耗时。Title 取工作项 `item.json` 的 `id + title`，耗时在任务结束时冻结，人工核验阶段显示琥珀色 ◌ 而不是绿色 ✓。
 
+`run` 的 `init` 与 `refresh` 阶段会在展开详情中显示门禁、快照、材料索引、断链、决策和契约摘要；键值行左右对齐，最多展示 6 行。
+
 - **macOS**：`pbi_capsule.py`（PyObjC NSPanel，可拖动），事件走继承管道。需要 PyObjC，缺失时降级 stderr 行。
-- **Windows**：`pbi_capsule_win.py`（tkinter，右上角置顶），事件走 JSONL spool 文件（Windows 无法可靠继承 fd）。标准 Windows Python 自带 tkinter；缺失时同样降级 stderr 行。
+- **Windows**：`pbi_capsule_qt.py`（PySide6 / Qt 6，浅色置顶窗口），事件走 JSONL spool 文件。默认高度为 920 逻辑像素，但不超过当前屏幕可用高度；右下角可调整尺寸。支持逐项状态、Ctrl＋滚轮缩放、Ctrl＋0 重置、像素级滚动和手动关闭。Qt 按显示器 DPI 渲染，不拉伸截图。
+
+Windows 图形依赖安装在项目的 `.venv`，胶囊自动选用其中的 Python，命令行本身仍可由其他 Python 启动：
+
+```powershell
+uv venv --python 3.13 .venv
+uv pip install --python .venv/Scripts/python.exe PySide6
+```
+
+启动使用 `pythonw.exe` 和 `CREATE_NO_WINDOW`，不另开 CMD 黑框。旧 `pbi_capsule_win.py` 仅保留兼容测试，不是当前默认界面。
+
+Windows 顶部的 **−** 会把详情窗口收起为桌面置顶的圆角胶囊，不是最小化到任务栏。胶囊显示当前窗口最新任务的编号、状态和耗时；运行中持续计时，结束后冻结，未完成的人工检查显示“待确认”。拖动胶囊可移动位置，点击 **↗** 恢复原详情尺寸、缩放和展开状态，点击 **×** 关闭。收起不会停止任务或事件监听。“最新任务”指该窗口事件流中的最新任务，不跨项目自动检索。
 
 两者共用 `pbi_progress_model.py` 的状态语义与控制通道，`capsule` 命令的远程展开/回放在两个平台一致。
 
@@ -148,6 +166,12 @@ MCP 变更是调用方登记的声明，**不代表工具已实测模型**；视
 
 **六阶段引擎（M2，可选）**：默认仍是 v1 五阶段；加 `--engine v2`（放在子命令前，如 `pbi_workbench.py --engine v2 run ...`）启用 `scope/discover/plan/execute/verify/accept` 六阶段事件，并在事件里双写 `stage` 与 `phase`。项目级配置放 `<workspace>/workbench.yaml`（schema `pbi-workbench/project/v1`），任务模板放 `core/templates/*.yaml`；未配置时用内置默认，v1 命令输出不受影响。
 
+### 可见任务的启动门禁
+
+用户需要实时展示时，使用 `new <workspace> <item> <title> --start-capsule`，先建档并确认界面接收，再开始检索、快照和模型施工。无需预先编写计划。Windows Qt 启动必须返回匹配任务与事件流的 `receipt`，其中 `visible=true`、`protocol=2`；没有回执会报错，不再把进程创建当作界面就绪。
+
+计划补齐后使用 `capsule --workspace <workspace> --item <item> --sync-plan`。恢复未结束任务使用 `--resume`，保留已有事件与步骤，不用 `--force` 清空重来。阶段开始先登记，再执行，再按真实结果登记完成或失败。技能约束执行顺序，程序回执验证界面，两者缺一不可。
+
 ### 浮窗控制与回放 (`capsule`)
 
 ```bash
@@ -156,6 +180,23 @@ python -X utf8 pbi_workbench.py capsule --replay "<workspace_dir>/work-items/REC
 ```
 
 第一条让当前浮窗展开/折叠某个阶段（供 Agent 或脚本回连，可用 `--task run` 限定来源命令）；第二条在新浮窗中回放已保存的事件。
+
+阶段统一使用 `init / refresh / model / check / visual`。旧脚本、事件归档或阶段状态快照中的 `mcp` 自动映射到 `model`，不会生成重复节点。`spec` 在任务数据中出现时插入 `init` 之后，`report` 出现时插入 `model` 之后，进度分母同步按实际阶段计算。TE2 计划执行向 `model` 阶段汇报，断链核验向 `check` 阶段汇报。
+
+计划步骤的 `kind` 支持度量、普通列、计算组、关系、表、分区/PQ、RLS、参数、层次结构，以及 PBIR 的页面、视觉对象、筛选器和书签。缺少 `kind` 的旧计划继续兼容，UI 默认按度量展示。契约可以记录这些类型，不代表 TE2 执行器已支持它们；当前 TE2 自动执行仍仅支持度量，PBIR 与其他模型对象应使用对应工具，不得当作度量执行。
+
+跨多次 MCP 调用的实时任务使用同一个胶囊，不要用单条 `validate` 的浮窗冒充完整任务：
+
+```bash
+python -X utf8 pbi_workbench.py capsule --workspace "<workspace_dir>" --item REQ-001 --live-start
+python -X utf8 pbi_workbench.py capsule --workspace "<workspace_dir>" --item REQ-001 --event-file "<events.json>"
+```
+
+先通过 `task start` 启动任务并确认可见回执，再准备 `plan.json`，完成后使用 `capsule --sync-plan` 同步。启动时列出核心待执行阶段，按任务计划补入可选阶段，并载入可展开的工作项、目录和对象步骤。`--event-file` 接收事件对象或数组，调用方在实际操作前后登记 `phase_started`、`step_started`、`step_done`、`phase_done` 等事件，最终登记 `task_finished`。没有完成的视觉检查使用 `phase_manual`，不得假报通过。阶段耗时按事件时间计算，总耗时包含等待时间并在结束时冻结。每个细需求必须使用独立且稳定的 `step_id`。在实际 MCP 操作前登记 `step_started`，只有对应查询或校验成功后才登记 `step_done`；失败登记 `step_failed` 并写明原因。不要在整个批处理完成后一次性把所有步骤假标为完成。`detail.operation`、`detail.result`、`detail.note` 会显示在该步骤的展开详情中。实时记录保存在工作项的 `capsule-live.jsonl` 和 `task-events.json`，同一工作项不允许隐式覆盖现有实时会话。
+
+Windows 胶囊使用浅色界面，标题区域可拖动，右上角 × 或 Esc 手动关闭。启动采用无控制台方式，不另开 CMD 黑框。
+
+手动打开历史胶囊使用上面的 `capsule --replay` 命令。本地打包程序、截图和日志不是发行内容，不随源码上传。
 
 ### 创建工作项 (`new`)
 

@@ -60,6 +60,7 @@ def test_yaml_rejects_tab_indent():
 
 
 def test_stage_order_and_mapping():
+    assert core_stages.stage_for_phase("model") == ("execute", "dual_write")
     assert core_stages.stage_for_phase("mcp") == ("execute", "dual_write")
     assert core_stages.stage_for_phase("visual") == ("accept", "manual")
     assert core_stages.stage_for_phase("unknown") == (None, None)

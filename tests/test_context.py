@@ -1,5 +1,7 @@
 """Tests for the context evidence search and glossary expansion."""
 import json
+import subprocess
+import sys
 
 import pytest
 
@@ -35,6 +37,73 @@ class TestContext:
         assert "Material evidence" in text
         assert "Static PBIP matches" in text
         assert "Limits & Material Warnings" in text
+
+    def test_compact_limits_evidence_and_pbip_matches(self, indexed_workspace):
+        materials = indexed_workspace.parent / "materials"
+        for index in range(9):
+            name = "00-large.md" if index == 0 else f"{index:02d}-match.md"
+            (materials / name).write_text(
+                "COMPACTTOKEN " + ("x" * 600) + "\n", encoding="utf-8"
+            )
+        pbi.refresh(indexed_workspace)
+
+        model_path = indexed_workspace / "index" / "powerbi" / "inventory.json"
+        model = json.loads(model_path.read_text(encoding="utf-8"))
+        tables = []
+        for index in range(10):
+            matched_declarations = [
+                {"name": f"COMPACTTOKEN_Field_{n}", "clean_name": f"Field_{n}"}
+                for n in range(12 if index == 0 else 1)
+            ]
+            table_file = (
+                "compacttoken-only.tmdl" if index == 1 else f"table_{index}.tmdl"
+            )
+            if index == 1:
+                matched_declarations = [{"name": "Unmatched", "clean_name": "Unmatched"}]
+            tables.append({
+                "file": table_file,
+                "table": f"Table{index}",
+                "declarations": matched_declarations,
+            })
+        model["reports"][0]["tables"] = tables
+        write_json(model_path, model)
+
+        result = pbi.context(
+            indexed_workspace, "REQ-001", ["COMPACTTOKEN"], compact=True
+        )
+        assert result["evidence_hits"] == 9
+        output = indexed_workspace / "work-items" / "REQ-001" / "context.md"
+        text = output.read_text(encoding="utf-8")
+        evidence = text.split("## Material evidence", 1)[1].split(
+            "## Image references", 1
+        )[0]
+        evidence_lines = [line for line in evidence.splitlines() if line.startswith("- ")]
+        assert len(evidence_lines) == 8
+        large_line = next(line for line in evidence_lines if "00-large.md" in line)
+        assert len(large_line.split("]: ", 1)[1]) <= 500
+        assert "excerpt_truncated" in large_line
+
+        matches_text = text.split("## Static PBIP matches", 1)[1].split(
+            "## Limits & Material Warnings", 1
+        )[0]
+        assert "(8/10)" in matches_text
+        matches = json.loads(matches_text.split("\n", 1)[1].strip())
+        assert len(matches) == 8
+        assert len(matches[0]["declarations"]) == 10
+        assert matches[1]["declarations"] == []
+
+    def test_context_cli_accepts_compact(self, indexed_workspace):
+        proc = subprocess.run(
+            [
+                sys.executable, pbi.__file__, "context", str(indexed_workspace),
+                "REQ-001", "GMV", "--compact", "--progress", "off",
+            ],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert "context.md" in proc.stdout
 
     def test_case_insensitive_and_ascii_word_boundary(self, indexed_workspace):
         result = pbi.context(indexed_workspace, "REQ-001", ["gmv"])

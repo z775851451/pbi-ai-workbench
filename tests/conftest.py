@@ -1,10 +1,22 @@
 """Shared pytest fixtures for pbi-ai-workbench tests."""
 import importlib.util
 import json
+import os
 import sys
+import tempfile
+import uuid
 from pathlib import Path
 
 import pytest
+
+# Set before imports and inherit into subprocesses. Tests never discover the
+# user's live hub or write their persistent state. Real GUI smoke is separate.
+_TEST_STATE = tempfile.TemporaryDirectory(prefix="pbiwb-tests-")
+os.environ["PBI_WORKBENCH_STATE_DIR"] = _TEST_STATE.name
+os.environ["PBI_WORKBENCH_HUB_NAME"] = "pbiwb-test-" + uuid.uuid4().hex
+os.environ["PBI_WORKBENCH_NO_UI"] = "1"
+os.environ["QT_QPA_PLATFORM"] = "offscreen"
+os.environ["PYTHONUTF8"] = "1"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT = REPO_ROOT / "pbi_workbench.py"

@@ -14,18 +14,32 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-PHASE_LABELS = {
-    "init": "① init · 工作区初始化",
-    "refresh": "② refresh · 索引与断链扫描",
-    "mcp": "③ MCP · Authoring 修改模型",
-    "check": "④ 对数核验 · reconcile",
-    "visual": "⑤ Desktop · 视觉核验",
+CORE_PHASE_ORDER = ["init", "refresh", "model", "check", "visual"]
+OPTIONAL_PHASE_ORDER = {"spec": ("after", "init"), "report": ("after", "model")}
+PHASE_TITLES = {
+    "init": "门禁与改前快照",
+    "spec": "口径确认与契约",
+    "refresh": "索引与字段摸底",
+    "model": "模型施工与 BPA",
+    "report": "报表视觉施工",
+    "check": "对数与断链核验",
+    "visual": "渲染核验与签收",
 }
-PHASE_ORDER = ["init", "refresh", "mcp", "check", "visual"]
+PHASE_ALIASES = {"mcp": "model"}
+PHASE_ORDER = CORE_PHASE_ORDER.copy()
+# Kept for the older renderers; numbering is supplied by the visible timeline.
+PHASE_LABELS = PHASE_TITLES.copy()
+KIND_LABELS = {
+    "measure": "度量", "column": "列", "calculation_group": "计算组",
+    "relationship": "关系", "table": "表", "partition": "分区/PQ",
+    "role": "RLS", "parameter": "参数", "hierarchy": "层次结构",
+    "page": "页面", "visual": "视觉对象", "filter": "筛选器", "bookmark": "书签",
+}
 
 ROW_H = 17
 MAX_CHILDREN = 60
-CONTROL_DIR = Path.home() / ".pbi-workbench" / "capsules"
+CONTROL_DIR = Path(os.environ.get(
+    "PBI_WORKBENCH_STATE_DIR", Path.home() / ".pbi-workbench")) / "capsules"
 
 
 def parse_event_time(value):
@@ -61,6 +75,105 @@ def merge_detail(old, new):
     merged = dict(old or {})
     merged.update(new or {})
     return merged
+
+
+def normalize_phase(phase):
+    """Return the shared phase name, leaving unknown names untouched."""
+    return PHASE_ALIASES.get(phase, phase)
+
+
+def normalize_phases(raw_phases):
+    """Copy saved phase entries and merge aliases without losing real progress.
+
+    A non-pending entry wins over a pending placeholder. Otherwise the newest
+    timestamp wins when both entries have one; insertion order breaks ties and
+    supplies the order for snapshots without timestamps. Both Qt's ``status``
+    and the shared model's ``state`` dictionaries are accepted.
+    """
+    if isinstance(raw_phases, dict):
+        entries = raw_phases.items()
+    else:
+        entries = ((entry.get("id") or entry.get("phase"), entry)
+                   for entry in (raw_phases or []) if isinstance(entry, dict))
+    normalized = {}
+
+    def state(entry):
+        return entry.get("status") or entry.get("state") or "pending"
+
+    def timestamp(entry):
+        for key in ("updated_at", "timestamp", "last_event_ts", "time"):
+            value = entry.get(key)
+            if isinstance(value, (int, float)):
+                return value
+            parsed = parse_event_time(value)
+            if parsed is not None:
+                return parsed
+        return None
+
+    for phase, raw_entry in entries:
+        phase = normalize_phase(phase)
+        if not phase or not isinstance(raw_entry, dict):
+            continue
+        entry = dict(raw_entry)
+        for key in ("id", "phase"):
+            if key in entry:
+                entry[key] = phase
+        if "name" in entry:
+            entry["name"] = PHASE_TITLES.get(phase, entry["name"])
+        old = normalized.get(phase)
+        if old is None:
+            normalized[phase] = entry
+            continue
+        old_active = state(old) != "pending"
+        new_active = state(entry) != "pending"
+        old_time, new_time = timestamp(old), timestamp(entry)
+        take_new = new_active if old_active != new_active else (
+            new_time >= old_time if old_time is not None and new_time is not None
+            else True)
+        other, winner = (old, entry) if take_new else (entry, old)
+        merged = dict(other)
+        merged.update(winner)
+        if "detail" in other or "detail" in winner:
+            merged["detail"] = merge_detail(other.get("detail"), winner.get("detail"))
+        # Avoid inheriting a stale pending field when representations differ.
+        if "state" in merged and "status" in merged:
+            winning_state = state(winner)
+            merged["state"] = {"failed": "fail"}.get(winning_state, winning_state)
+            merged["status"] = {"fail": "failed"}.get(winning_state, winning_state)
+        normalized[phase] = merged
+    return normalized
+
+
+def get_effective_phase_order(phases):
+    """Core phases plus present optional phases; append unknown names in order."""
+    present = []
+    for phase in phases or []:
+        if isinstance(phase, dict):
+            phase = phase.get("id") or phase.get("phase")
+        phase = normalize_phase(phase)
+        if phase and phase not in present:
+            present.append(phase)
+    order = CORE_PHASE_ORDER.copy()
+    for phase, (position, anchor) in OPTIONAL_PHASE_ORDER.items():
+        if phase in present:
+            index = order.index(anchor) + (position == "after")
+            order.insert(index, phase)
+    order.extend(phase for phase in present if phase not in order)
+    return order
+
+
+def _normalize_plan_phases(payload):
+    """Copy nested plan data so legacy event/replay payloads stay unchanged."""
+    if isinstance(payload, list):
+        return [_normalize_plan_phases(item) for item in payload]
+    if not isinstance(payload, dict):
+        return payload
+    return {
+        key: normalize_phase(value) if key == "phase" else (
+            normalize_phases(value) if key == "phases" and isinstance(value, dict)
+            else _normalize_plan_phases(value))
+        for key, value in payload.items()
+    }
 
 
 def init_children(detail):
@@ -105,7 +218,7 @@ def refresh_children(detail):
     return nodes
 
 
-def mcp_children(detail):
+def model_children(detail):
     changes = detail.get("changes") or []
     if isinstance(changes, dict):  # malformed payload: dict instead of list
         changes = [
@@ -258,10 +371,14 @@ def visual_children(detail):
     }]
 
 
+# Public compatibility name for older renderers and replay tooling.
+mcp_children = model_children
+
+
 PHASE_BUILDERS = {
     "init": init_children,
     "refresh": refresh_children,
-    "mcp": mcp_children,
+    "model": model_children,
     "check": check_children,
     "visual": visual_children,
 }
@@ -289,6 +406,7 @@ class CapsuleModel:
         self.categories = {}
         self.steps = {}
         self.step_states = {}
+        self.step_details = {}
         self._plan_auto_expanded = False
         self.dirty = True
 
@@ -332,22 +450,26 @@ class CapsuleModel:
                 self.step_states.setdefault(step_id, "pending")
 
     def _touch_phase(self, phase):
-        """Register a phase, keeping canonical PHASE_ORDER where known."""
-        if not phase or phase in self.phase_order:
+        """Keep observed phases in shared order, without inventing core phases."""
+        phase = normalize_phase(phase)
+        if not phase:
             return
-        if phase in PHASE_ORDER:
-            rank = PHASE_ORDER.index(phase)
-            for earlier in reversed(PHASE_ORDER[:rank]):
-                if earlier in self.phase_order:
-                    self.phase_order.insert(
-                        self.phase_order.index(earlier) + 1, phase)
-                    return
-            for later in PHASE_ORDER[rank + 1:]:
-                if later in self.phase_order:
-                    self.phase_order.insert(
-                        self.phase_order.index(later), phase)
-                    return
-        self.phase_order.append(phase)
+        present = {normalize_phase(name) for name in self.phase_order}
+        present.add(phase)
+        self.phase_order = [name for name in get_effective_phase_order(
+            self.phase_order + [phase]) if name in present]
+        self.phases.setdefault(phase, {"state": "pending"})
+
+    def _touch_plan_phases(self, payload):
+        if isinstance(payload, list):
+            for item in payload:
+                self._touch_plan_phases(item)
+        elif isinstance(payload, dict):
+            if payload.get("phase"):
+                self._touch_phase(payload["phase"])
+            for value in payload.values():
+                if isinstance(value, (dict, list)):
+                    self._touch_plan_phases(value)
 
     def _record(self, phase, event, state):
         if not phase:
@@ -365,8 +487,9 @@ class CapsuleModel:
             entry["detail"] = merge_detail(entry.get("detail"), event["detail"])
 
     def apply(self, event):
+        event = _normalize_plan_phases(event)
         kind = event.get("event")
-        phase = event.get("phase")
+        phase = normalize_phase(event.get("phase"))
         event_time = parse_event_time(event.get("time"))
         if kind == "task_started":
             self.started_at = event_time or time.time()
@@ -381,14 +504,24 @@ class CapsuleModel:
             self.categories = {}
             self.steps = {}
             self.step_states = {}
+            self.step_details = {}
             self.task_label = "{} · {}".format(
                 self.item_id, basename(event.get("workspace", "")))
+        elif kind == "phase_planned":
+            if phase:
+                self._touch_phase(phase)
+                entry = self.phases[phase]
+                entry["detail"] = merge_detail(entry.get("detail"), event.get("detail"))
         elif kind == "goal_planned":
             self.plan = event.get("goal") or {}
+            self._touch_plan_phases(self.plan)
         elif kind == "work_item_planned":
             work_item = event.get("work_item") or {}
+            phase = work_item.get("phase") or phase
+            if phase:
+                work_item["phase"] = phase
             self.work_items.append(work_item)
-            phase = work_item.get("phase")
+            self._touch_plan_phases(work_item)
             if phase:
                 self._touch_phase(phase)
                 if not self._plan_auto_expanded:
@@ -397,12 +530,14 @@ class CapsuleModel:
             self._register_nested(work_item)
         elif kind == "category_planned":
             category = event.get("category") or {}
+            self._touch_plan_phases(category)
             key = (category.get("work_item_id"), category.get("id"))
             if key not in self.categories:
                 self.categories.setdefault(key, category)
                 self._expand_root(category)
         elif kind == "step_planned":
             step = event.get("step") or {}
+            self._touch_plan_phases(step)
             step_id = self._step_id(step)
             if step_id:
                 self.steps.setdefault(step_id, step)
@@ -416,6 +551,10 @@ class CapsuleModel:
                     "step_failed": "fail",
                     "step_manual": "manual",
                 }[kind]
+                detail = self.step_details.setdefault(step_id, {})
+                detail.update(event.get("detail") or {})
+                if event.get("reason"):
+                    detail["reason"] = event["reason"]
         elif kind == "round_started":
             self.round = event.get("round", self.round)
         elif kind in {"phase_started", "phase_done", "phase_failed", "phase_manual"}:
@@ -453,6 +592,9 @@ class CapsuleModel:
         self.dirty = True
 
     def toggle_phase(self, phase):
+        phase = normalize_phase(phase)
+        if not phase:
+            return
         if phase in self.expanded:
             self.expanded.discard(phase)
         else:
@@ -460,6 +602,17 @@ class CapsuleModel:
         self.dirty = True
 
     def toggle_node(self, node_id):
+        if not node_id:
+            return
+        if node_id.startswith("phase:"):
+            phase, separator, path = node_id[len("phase:"):].partition("/")
+            phase = normalize_phase(phase)
+            if not separator:
+                self.toggle_phase(phase)
+                return
+            node_id = "phase:" + phase + separator + path
+        else:
+            node_id = normalize_phase(node_id)
         if node_id in self.expanded:
             self.expanded.discard(node_id)
         else:
@@ -504,8 +657,11 @@ class CapsuleModel:
         name = step.get("name") or step.get("target") or step_id
         category = self._category_name(step)
         if category:
-            return "待填写：{} · 所属门类：{}".format(name, category)
-        return "下一步：{}".format(name)
+            return "{}：{} · 所属门类：{}".format(
+                "执行中" if self.step_states.get(step_id) == "running" else "下一步",
+                name, category)
+        return "{}：{}".format(
+            "执行中" if self.step_states.get(step_id) == "running" else "下一步", name)
 
     def _step_node(self, step):
         step_id = self._step_id(step)
@@ -518,19 +674,26 @@ class CapsuleModel:
             notes.append(str(step["description"]))
         if step.get("source"):
             notes.append("依据：" + str(step["source"]))
+        detail = self.step_details.get(step_id) or {}
+        for key, title in (("operation", "当前操作"), ("note", "执行记录"),
+                           ("reason", "原因"), ("result", "结果")):
+            if detail.get(key) is not None:
+                notes.append(title + "：" + str(detail[key]))
         return {
             "id": "step:" + step_id,
             "label": "{} {}".format(symbol, label),
-            "value": str(step.get("action") or ""),
+            "value": {"pending": "等待", "running": "执行中", "done": "完成",
+                      "fail": "失败", "manual": "待确认"}.get(state, state),
             "tone": {"done": "done", "fail": "fail", "running": "run",
                      "manual": "manual"}.get(state, "pending"),
             "note": notes,
         }
 
     def _plan_nodes_for(self, phase):
+        phase = normalize_phase(phase)
         nodes = []
         for work_item in self.work_items:
-            if work_item.get("phase") != phase:
+            if normalize_phase(work_item.get("phase")) != phase:
                 continue
             wid = work_item.get("id") or ""
             children = []
@@ -642,7 +805,7 @@ class CapsuleModel:
             children = PHASE_BUILDERS.get(phase, lambda _d: [])(detail)
             plan_nodes = self._plan_nodes_for(phase)
             if plan_nodes:
-                if phase in {"init", "refresh", "mcp"}:
+                if phase in {"init", "refresh", "model"}:
                     children = plan_nodes
                 else:
                     children = plan_nodes + children

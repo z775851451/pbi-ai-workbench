@@ -18,6 +18,7 @@ STAGE_GOALS = {
 PHASE_TO_STAGE = {
     "init": ("discover", "substep"),
     "refresh": ("discover", "substep"),
+    "model": ("execute", "dual_write"),
     "mcp": ("execute", "dual_write"),
     "check": ("verify", "dual_write"),
     "visual": ("accept", "manual"),
