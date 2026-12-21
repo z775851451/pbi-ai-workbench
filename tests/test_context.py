@@ -139,6 +139,17 @@ class TestContext:
         )
         assert "销售额" in text and "Glossary expansion active" in text
 
+    def test_default_repo_glossary_discovered(self, indexed_workspace):
+        from pathlib import Path
+
+        result = pbi.context(indexed_workspace, "REQ-001", ["GMV"])
+        repo_glossary = (Path(pbi.__file__).resolve().parent / "glossary.json").resolve()
+        assert any(Path(src).resolve() == repo_glossary for src in result["glossary_sources"])
+        text = (indexed_workspace / "work-items" / "REQ-001" / "context.md").read_text(
+            encoding="utf-8"
+        )
+        assert "Glossary expansion active" in text
+
     def test_missing_keyword_raises(self, indexed_workspace):
         with pytest.raises(ValueError, match="at least one keyword"):
             pbi.context(indexed_workspace, "REQ-001", ["   "])

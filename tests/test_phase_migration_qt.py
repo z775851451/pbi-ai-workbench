@@ -5,7 +5,6 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest
 pytest.importorskip("PySide6")
-from PySide6.QtWidgets import QApplication, QLabel, QWidget
 from pbi_capsule_qt import (
     TaskSession, WorkbenchHubWindow, PHASE_ORDER, PHASE_TITLES, KIND_LABELS,
     get_effective_phase_order,
@@ -27,7 +26,7 @@ def test_legacy_events_use_single_canonical_model_phase(event, status):
     sess.apply_event(ev)
     assert sess.phases["model"]["status"] == status
     assert "mcp" not in sess.phases
-    assert sess.phases["model"]["name"] == "模型施工与 BPA"
+    assert sess.phases["model"]["name"] == "模型修改与质检"
     assert ev == original
 
 
@@ -37,7 +36,7 @@ def test_optional_phases_only_appear_when_planned_or_observed():
     sess.apply_event({"event": "phase_planned", "phase": "report"})
     sess.apply_event({"event": "phase_done", "phase": "spec"})
     assert get_effective_phase_order(sess.phases) == [
-        "init", "spec", "refresh", "model", "report", "check", "visual"]
+        "env", "spec", "refresh", "plan", "model", "report", "check"]
     assert sess.phases["spec"]["status"] == "done"
     assert sess.phases["report"]["status"] == "pending"
 
@@ -83,6 +82,30 @@ def test_plans_route_report_categories_and_deduplicate_nested_events():
     assert "report" in get_effective_phase_order(sess.phases)
 
 
+def test_plan_revision_updates_existing_steps_and_removes_stale_steps():
+    sess = session()
+    sess.apply_event({"event": "goal_planned", "goal": {"work_items": [{
+        "id": "WI-1", "phase": "plan", "steps": [
+            {"id": "S-1", "phase": "plan", "target": "指标 A", "dax": "1"},
+            {"id": "S-2", "phase": "plan", "target": "指标 B", "dax": "2"},
+        ],
+    }]}})
+    sess.apply_event({"event": "step_done", "step_id": "S-1"})
+    sess.apply_event({"event": "goal_planned", "goal": {"work_items": [{
+        "id": "WI-1", "phase": "plan", "steps": [
+            {"id": "S-1", "phase": "plan", "target": "指标 A", "dax": "1 + 1"},
+            {"id": "S-3", "phase": "model", "target": "临时关系",
+             "amended": True},
+        ],
+    }]}})
+
+    assert set(sess.steps_by_id) == {"S-1", "S-3"}
+    assert sess.steps_by_id["S-1"]["dax"] == "1 + 1"
+    assert sess.steps_by_id["S-1"]["status"] == "done"
+    assert sess.steps_by_id["S-3"]["amended"] is True
+    assert len(sess.categories["default"]["steps"]) == 2
+
+
 def test_legacy_plan_category_uses_model_and_new_object_labels():
     sess = session()
     sess.apply_event({"event": "work_item_planned", "work_item": {
@@ -96,37 +119,30 @@ def test_legacy_plan_category_uses_model_and_new_object_labels():
     }
 
 
-@pytest.fixture(scope="module")
-def app():
-    return QApplication.instance() or QApplication([])
-
-
-def card_host():
-    # Build only the real card widgets; no singleton IPC, timers, tray or user state.
+def hub_state_host():
     host = WorkbenchHubWindow.__new__(WorkbenchHubWindow)
-    QWidget.__init__(host)
-    host.expanded_tasks = {"test::REQ-001": True}
-    host.expanded_phases = {}
+    host.expanded_tasks = {}
+    host.selected_phases = {}
     host.expanded_folders = {}
     host.expanded_steps = {}
     return host
 
 
-def test_current_card_renders_only_present_optional_phases(app):
-    host = card_host()
+def test_hub_payload_contains_only_present_optional_phases():
+    host = hub_state_host()
     sess = session()
-    card = host._build_task_card(sess, False)
-    labels = [x.text() for x in card.findChildren(QLabel)]
-    assert PHASE_TITLES["model"] in labels
-    assert PHASE_TITLES["spec"] not in labels
-    assert PHASE_TITLES["report"] not in labels
-    card.deleteLater()
+    payload = host._serialize_session(sess)
+    phase_ids = [phase["id"] for phase in payload["phases"]]
+    assert "model" in phase_ids
+    assert "spec" not in phase_ids
+    assert "report" not in phase_ids
+    assert "visual" not in phase_ids
+
     sess.apply_event({"event": "phase_done", "phase": "report"})
     sess.apply_event({"event": "phase_planned", "phase": "spec"})
-    card = host._build_task_card(sess, False)
-    labels = [x.text() for x in card.findChildren(QLabel)]
-    assert PHASE_TITLES["report"] in labels
-    assert PHASE_TITLES["spec"] in labels
-    card.deleteLater()
-    host.deleteLater()
-    app.processEvents()
+    payload = host._serialize_session(sess)
+    phase_ids = [phase["id"] for phase in payload["phases"]]
+    assert "report" in phase_ids
+    assert "spec" in phase_ids
+    assert next(phase for phase in payload["phases"]
+                if phase["id"] == "report")["title"] == PHASE_TITLES["report"]

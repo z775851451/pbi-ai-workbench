@@ -8,8 +8,10 @@
 | **PBI AI Workbench** (`pbi_workbench.py`) | 材料检索、PBIP 跨层血缘/断链检查、计划驱动建档、CSV 对账 | `apply-plan --model-engine te2` 内置执行器**只支持纯度量变更**：默认离线写本地 TMDL 并留快照，显式 `--live` 才连运行中的 Desktop；`manual` 只生成/校验契约不执行；`probe-values`/`run-dax` 经 dscmd 读值/查询，不发布到 Service |
 | **TE2 CLI** | 用户选 TE2+dscmd 时的模型元数据写入、计算处理、落盘、BPA | 混合对象变更用独立可复核的 TE2 C# 脚本，不能假称内置执行器支持全部对象 |
 | **Power BI Authoring MCP** | 语义模型编辑、DAX 查询 | 不因可用就取代已选工具链；须用户明确选择或同意降级（含只读查询） |
-| **Report Author CLI** (`powerbi-report-author`) | 定点编辑 PBIR 页面/视觉/筛选器/格式 + 结构校验 | — |
+| **Report Author CLI** (`powerbi-report-author`) | 只读校验 PBIR 结构；经用户明确授权后定点调整存量视觉展示属性，或单页孤立存量视觉的绑定/筛选器/书签 | 不替代用户新建视觉对象；需要新增视觉时由用户在 Desktop 添加 |
 | **Power BI Desktop** | 重载 `.pbip`，核验实际渲染、交互和最终效果 | — |
+
+涉及 Power BI / Fabric Service 或 REST API 的上云操作（发布、云端刷新、管理、血缘等）不在上述本地五工具范围内，须先获用户明确批准方可执行。
 
 ## TE2 + dscmd 分工
 

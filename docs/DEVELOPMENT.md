@@ -2,7 +2,7 @@
 
 > 读者：接手本项目的开发者或开发型 Agent。
 > 配套文档：`README.md`（使用上手）、`docs/CAPSULE_TOOL_GUIDE.md`（工具说明与运维视角）。
-> 本文保留早期架构参考，部分实现描述已过时。当前任务模式、停止门禁、Qt 回执及测试隔离见 [TASK_RUNTIME.md](TASK_RUNTIME.md)。执行规则仅以 [仓库工作流](../Skills/pbi-dev-workflow/SKILL.md) 为准。
+> 本文保留早期架构参考，部分实现描述已过时。当前任务模式、停止门禁、Qt 回执及测试隔离见 [TASK_RUNTIME.md](TASK_RUNTIME.md)。执行规则仅以 [仓库工作流](../SKILL.md) 为准。
 
 ## 1. 系统架构
 
@@ -35,7 +35,7 @@
 | `pbi_capsule.py` | macOS 胶囊渲染（PyObjC NSPanel + 继承 fd 管道） | `CapsuleController.tick_`、`handle_tree_click`、`build_ui/layout/rebuild` |
 | `pbi_capsule_win.py` | Windows 胶囊渲染（tkinter + JSONL spool，无 PyObjC/fd 继承） | `CapsuleWindow.tick`、`_on_row_click`、`--spool/--replay/--self-test` |
 | `tests/` | pytest 套件（原 93 例 + 新增基线/核心例） | `conftest.build_workspace`、`test_progress_model.py`、`baseline/test_cli_snapshots.py`、`test_core.py` |
-| `Skills/pbi-dev-workflow/` | Agent 工作流规范（含度量组织与描述规范） | SKILL.md |
+| `SKILL.md` & `references/` | Agent 工作流规范（含度量组织与描述规范） | 路由入口 + 6 份参考文档 |
 | `.github/workflows/` | CI：pytest 矩阵 3.9(钉 ubuntu-22.04)/3.13/3.15 | — |
 
 `pbi_workbench.py` 内部分层（自上而下）：常量与工具函数（`read_json/write` 原子写）→ `ProgressBus` → 扫描与索引（`inventory/refresh`）→ 契约（`SCHEMAS/validate_item`）→ 检索（`context`）→ 对账（`reconcile/_check_detail`）→ 编排（`run_task/_emit_plan/_resolve_plan_step_id`）→ UI 编排（`run_with_progress_window/start_capsule_process/_capsule_command`）→ `main`。
@@ -93,7 +93,7 @@
 - `categories[].root`：Display Folder 根（业务域，如 `Sales`）；缺省时 category 直接挂在工作项下。
 - `steps[].action`：新增/修改/删除；`description`：一句话业务口径，**不写页面用途、不写实现**。
 - `plan_ver`：每次计划变更递增；多轮重跑按 `(round, plan_ver)` 隔离。
-- 组织规范（分层语言、命名、description）见 `Skills/pbi-dev-workflow/SKILL.md`「度量组织与描述规范」。
+- 组织规范（分层语言、命名、description）见 `references/modeling.md`。
 
 ## 4. 事件协议
 

@@ -1,5 +1,6 @@
 
 import argparse
+import copy
 import csv
 import ctypes
 import ctypes.util
@@ -25,7 +26,8 @@ import pbi_task_runtime as task_runtime
 
 from pbi_progress_model import (
     CONTROL_DIR, control_id_for, iter_controls, PHASE_ORDER, PHASE_TITLES,
-    normalize_phase, get_effective_phase_order,
+    normalize_phase, get_effective_phase_order, parse_event_time,
+    COMPLEXITY_LEVELS,
 )
 
 from core import SCHEMA_VERSION as _CORE_SCHEMA_VERSION
@@ -196,7 +198,7 @@ class ProgressBus:
         })
 
     def _step_event(self, kind, step_id, detail=None, reason=None):
-        payload = {"event": kind, "step_id": step_id,
+        payload = {"event": kind, "phase": self._phase, "step_id": step_id,
                    "round": self._round, "time": now()}
         if detail:
             payload["detail"] = detail
@@ -227,12 +229,15 @@ class ProgressBus:
             "detail": detail, "time": now(),
         })
 
-    def phase_progress(self, done, total=None, message=""):
-        self._emit({
+    def phase_progress(self, done, total=None, message="", detail=None):
+        payload = {
             "event": "phase_progress", "phase": self._phase,
             "round": self._round, "done": done, "total": total,
             "message": message, "time": now(),
-        })
+        }
+        if detail:
+            payload["detail"] = detail
+        self._emit(payload)
 
     def phase_done(self, detail=None):
         elapsed = (
@@ -1167,12 +1172,59 @@ def summarize_manifest(current, reused=0, removed=0, warnings=None, git_info=Non
         "material_details": details,
     }
 
-def refresh(workspace, status_only=False):
+def _pbip_changed_since_inventory(project: Path, pbip_name: str, inv_path: Path) -> bool:
+    """Fast mtime-only check whether the PBIP model or report changed since inventory.json."""
+    if not inv_path.is_file():
+        return True
+    try:
+        inv_mtime = inv_path.stat().st_mtime
+    except OSError:
+        return True
+    stem = Path(pbip_name).stem if pbip_name else ""
+    pbip_file = project / pbip_name if pbip_name else None
+    if pbip_file and pbip_file.is_file():
+        try:
+            if pbip_file.stat().st_mtime > inv_mtime + 0.5:
+                return True
+        except OSError:
+            pass
+    check_exts = {".tmdl", ".pbir", ".json", ".pbip"}
+    for suffix in (".SemanticModel", ".Report"):
+        if not stem:
+            continue
+        sub_dir = project / f"{stem}{suffix}"
+        if not sub_dir.is_dir():
+            continue
+        for root_str, dirnames, filenames in os.walk(sub_dir):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".") and d != ".pbi"]
+            for fname in filenames:
+                if Path(fname).suffix.lower() not in check_exts:
+                    continue
+                try:
+                    if (Path(root_str) / fname).stat().st_mtime > inv_mtime + 0.5:
+                        return True
+                except OSError:
+                    continue
+    return False
+
+
+def refresh(workspace, status_only=False, save_baseline=False, update_baseline=False):
+    if save_baseline and update_baseline:
+        raise ValueError("Cannot pass both --save-baseline and --update-baseline.")
+    if status_only and (save_baseline or update_baseline):
+        raise ValueError("--save-baseline and --update-baseline cannot be combined with --status.")
     cfg = config(workspace)
     project = Path(cfg["project"]).resolve()
     materials = Path(cfg["materials"]).resolve()
     if not materials.is_dir():
         raise ValueError("Materials directory is not available.")
+
+    baseline_path = workspace / "index" / "powerbi" / "inventory.baseline.json"
+    if save_baseline and baseline_path.is_file():
+        raise ValueError(
+            f"Baseline inventory already exists: {baseline_path}. "
+            "Do not overwrite the pre-edit baseline mid-task; pass --update-baseline only after final acceptance."
+        )
 
     manifest = workspace / "sources" / "manifest.json"
     previous = read_json(manifest) if manifest.exists() else {}
@@ -1194,9 +1246,17 @@ def refresh(workspace, status_only=False):
             else:
                 unchanged_files.append(relative)
         removed_files = sorted(previous.keys() - discovered.keys())
+        materials_changed = bool(new_files or modified_files or removed_files)
+        pbip_changed = _pbip_changed_since_inventory(
+            project,
+            cfg.get("pbip", ""),
+            workspace / "index" / "powerbi" / "inventory.json",
+        )
         return {
             "mode": "status_only",
-            "needs_refresh": bool(new_files or modified_files or removed_files),
+            "needs_refresh": bool(materials_changed or pbip_changed),
+            "materials_changed": materials_changed,
+            "pbip_changed": pbip_changed,
             "discovered": len(discovered),
             "unchanged": len(unchanged_files),
             "new_files": new_files,
@@ -1263,7 +1323,7 @@ def refresh(workspace, status_only=False):
         if re.fullmatch(r"[0-9a-f]{64}\.json", cache.name) and cache.name not in active:
             cache.unlink()
 
-    return summarize_manifest(
+    summary = summarize_manifest(
         current,
         reused=reused,
         removed=len(previous.keys() - current.keys()),
@@ -1271,6 +1331,12 @@ def refresh(workspace, status_only=False):
         git_info=git_info,
         desktop_info=desktop_info,
     )
+    if save_baseline or update_baseline:
+        write(baseline_path, model)
+        summary["baseline_saved"] = True
+        summary["baseline_path"] = str(baseline_path)
+        summary["baseline_action"] = "updated" if update_baseline else "created"
+    return summary
 
 def init(project, materials, workspace, selected):
     if not project.is_dir() or not materials.is_dir():
@@ -1313,9 +1379,12 @@ def init(project, materials, workspace, selected):
     write(workspace / "START_HERE.md", "\n".join(lines) + "\n")
     return refresh(workspace)
 
-def new_item(workspace, item, title, task_mode="real"):
+def new_item(workspace, item, title, task_mode="real", complexity="complex"):
     if task_mode not in task_runtime.TASK_MODES:
         raise ValueError("Unknown task mode.")
+    resolved_complexity = complexity or "complex"
+    if resolved_complexity not in COMPLEXITY_LEVELS:
+        raise ValueError(f"Unknown complexity: {resolved_complexity!r}.")
     config(workspace)
     folder = item_dir(workspace, item)
     folder.mkdir(parents=True, exist_ok=False)
@@ -1323,12 +1392,13 @@ def new_item(workspace, item, title, task_mode="real"):
     (folder / "runs").mkdir()
     write(folder / "item.json", {
         "schema_version": SCHEMA_VERSION,
-        "id": item, "title": title, "status": "draft", "created": now(),
+        "id": item, "title": title, "status": "draft",
+        "complexity": resolved_complexity, "created": now(),
     })
     write(folder / "spec.json", dict(SPEC_TEMPLATE))
     write(folder / "decisions.json", {"confirmed": [], "pending": []})
     task_runtime.update_state(folder, task_mode=task_mode, state="active")
-    return {"item": item, "path": str(folder)}
+    return {"item": item, "complexity": resolved_complexity, "path": str(folder)}
 
 
 # ---------------------------------------------------------------------------
@@ -1494,6 +1564,52 @@ def validate_item(workspace, item):
     return report
 
 
+def _lint_plan_changes(changes):
+    """Static modeling & reconciliation lint for planned model changes."""
+    errors = []
+    warnings = []
+    seen_ids = set()
+    for index, change in enumerate(changes):
+        raw_id = change.get("id")
+        step_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        if step_id:
+            if step_id in seen_ids:
+                errors.append(f"duplicate step id: {step_id!r}.")
+            seen_ids.add(step_id)
+        action = change.get("action")
+        target = change.get("target") or change.get("name") or f"step #{index + 1}"
+        if action in {"add", "modify"} and not str(change.get("description") or "").strip():
+            warnings.append(
+                f"步骤 {step_id or index + 1}（{target}）缺少 description 说明；建议补充简短中文业务说明。"
+            )
+        dax_expr = change.get("dax")
+        if isinstance(dax_expr, str) and re.search(r"\bFORMAT\s*\(", dax_expr, re.IGNORECASE):
+            warnings.append(
+                f"步骤 {step_id or index + 1}（{target}）的 DAX 包含 FORMAT()；若参与数值核对或后续聚合计算，请改用格式字符串。"
+            )
+    return errors, warnings
+
+
+def _assess_plan_complexity(plan, changes):
+    """Assess whether plan requires full 'complex' workflow based on deterministic signals."""
+    reasons = []
+    if any(str(c.get("kind") or "measure").strip() != "measure" for c in (changes or [])):
+        reasons.append("包含表/列/关系等非度量对象")
+    pending = ((plan.get("decisions") or {}).get("pending") or []) if isinstance(plan, dict) else []
+    if pending:
+        reasons.append("存在待确认业务口径")
+    if isinstance(plan, dict) and (plan.get("visuals") or []):
+        reasons.append("涉及报表视觉层关联")
+    cat_count = 0
+    if isinstance(plan, dict):
+        for wi in plan.get("work_items") or []:
+            if isinstance(wi, dict):
+                cat_count += len(wi.get("categories") or [])
+    if cat_count >= 2:
+        reasons.append("跨多个业务指标门类")
+    return ("complex" if reasons else "targeted"), reasons
+
+
 def _plan_model_changes(plan):
     changes = []
     for work_item in plan.get("work_items") or []:
@@ -1514,6 +1630,21 @@ def _plan_model_changes(plan):
     return changes
 
 
+def _should_auto_start_capsule(folder, plan, *, no_capsule=False):
+    """Return True when a validated plan should automatically launch the visible capsule."""
+    if no_capsule or os.environ.get("PBI_WORKBENCH_NO_UI") == "1":
+        return False
+    if (folder / "capsule-session.json").is_file():
+        return False
+    state = task_runtime.load_state(folder)
+    if state["state"] in task_runtime.TERMINAL_STATES or state["state"] == "paused":
+        return False
+    helper, _transport = _capsule_renderer()
+    if helper is None:
+        return False
+    return bool(_plan_model_changes(plan) or plan.get("work_items"))
+
+
 def apply_plan(
     workspace,
     item,
@@ -1522,6 +1653,8 @@ def apply_plan(
     model_engine="auto",
     live=False,
     bpa_rules=None,
+    confirm=False,
+    no_capsule=False,
 ):
     """Generate the work-item contracts from its canonical plan.json."""
     if model_engine not in {"auto", "te2", "manual"}:
@@ -1543,7 +1676,7 @@ def apply_plan(
     if force and not start_capsule:
         raise ValueError("--force requires --start-capsule.")
     folder = item_dir(workspace, item)
-    if resolved_engine == "te2":
+    if confirm:
         task_runtime.assert_model_write_allowed(folder)
     plan_path = folder / "plan.json"
     if not plan_path.is_file():
@@ -1595,11 +1728,41 @@ def apply_plan(
             change["target"] = target
         if not isinstance(change.get("folder"), str) or not change["folder"].strip():
             plan_errors.append(f"model change {index + 1} needs a display folder.")
+    lint_errors, modeling_warnings = _lint_plan_changes(changes)
+    plan_errors.extend(lint_errors)
     if plan_errors:
         return {"ok": False, "item": item, "errors": plan_errors}
+    if confirm and pending:
+        return {
+            "ok": False,
+            "item": item,
+            "model_engine": resolved_engine,
+            "status": "draft",
+            "phase": "plan",
+            "reason": "pending_decisions_unresolved",
+            "pending_decisions": pending,
+            "error": "存在未确认的业务口径（decisions.pending 非空），请先与用户确认并移入 decisions.confirmed 后再执行 --confirm。",
+        }
+    non_measure_steps = [
+        str(change["id"])
+        for change in changes
+        if str(change.get("kind") or "measure").strip() != "measure"
+    ]
+    if confirm and resolved_engine == "te2" and non_measure_steps:
+        return {
+            "ok": False,
+            "item": item,
+            "model_engine": resolved_engine,
+            "status": "draft",
+            "phase": "plan",
+            "reason": "mixed_plan_requires_manual_engine",
+            "non_measure_steps": non_measure_steps,
+            "error": "计划包含非度量对象（表/列/关系/计算组等），内置 TE2 执行器仅支持纯度量；请改用 --model-engine manual --confirm 并由独立脚本或 MCP 串行施工。",
+        }
 
+    final_delivery_sync = (not confirm) and plan.get("status") == "delivered" and resolved_engine == "manual"
     spec = {
-        "status": status,
+        "status": "delivered" if final_delivery_sync else "draft",
         "model_changes": changes,
         "filters_and_scope": scope,
         "visuals": visuals,
@@ -1614,18 +1777,15 @@ def apply_plan(
     if validation_errors:
         return {"ok": False, "item": item, "errors": validation_errors}
 
-    metadata_path = folder / "item.json"
-    metadata = read_json(metadata_path)
-    metadata["title"] = title.strip()
-    metadata["status"] = status
-    write(folder / "spec.json", spec)
-    write(folder / "decisions.json", decisions_doc)
-    write(metadata_path, metadata)
-    validation = validate_item(workspace, item)
-    if not validation["ok"]:
-        return {"ok": False, "item": item, "validation": validation}
+    auto_started_capsule = False
+    should_start_capsule = bool(start_capsule)
+    if not should_start_capsule and _should_auto_start_capsule(
+            folder, plan, no_capsule=no_capsule):
+        should_start_capsule = True
+        auto_started_capsule = True
 
-    if start_capsule:
+    capsule_result = None
+    if should_start_capsule:
         startup_state = task_runtime.update_state(
             folder, state="paused", visible_required=True, reason="waiting_for_visible_capsule")
         capsule_result = _capsule_live_command(argparse.Namespace(
@@ -1635,28 +1795,155 @@ def apply_plan(
         ))
         if not capsule_result.get("ok"):
             return {
-                "ok": False, "item": item, "validation": validation,
+                "ok": False, "item": item,
                 "capsule": capsule_result,
+                "capsule_auto_started": auto_started_capsule,
             }
         task_runtime.update_state(folder, state="active",
                                   expected_revision=startup_state["revision"])
 
     result = {
-        "ok": True, "item": item, "validation": validation,
+        "ok": True, "item": item,
         "model_engine": resolved_engine,
     }
-    if start_capsule:
+    if modeling_warnings:
+        result["modeling_warnings"] = modeling_warnings
+    if capsule_result is not None:
         result["capsule"] = capsule_result
+    if auto_started_capsule:
+        result["capsule_auto_started"] = True
+
+    if not final_delivery_sync:
+        # Gate on environment checks BEFORE writing draft/in_progress contracts to disk,
+        # so an env failure never leaves a contradictory "plan ready / draft" state.
+        try:
+            environment = _environment_detail(
+                engine_config["project"], engine_config["materials"],
+                engine_config["pbip"], folder, live=live)
+        except (OSError, ValueError) as exc:
+            reason = str(exc)
+            _publish_environment_phase(workspace, item, reason=reason)
+            return dict(result, ok=False, phase="env", reason=reason)
+        environment_delivery = _publish_environment_phase(
+            workspace, item, detail=environment)
+        if (environment_delivery.get("reason") == "capsule_events_unacknowledged"
+                or (task_runtime.load_state(folder).get("visible_required")
+                    and not environment_delivery.get("ok"))):
+            return dict(result, ok=False, phase="env", capsule_event=environment_delivery)
+
+    metadata_path = folder / "item.json"
+    metadata = read_json(metadata_path)
+    prev_complexity = metadata.get("complexity") if metadata.get("complexity") in COMPLEXITY_LEVELS else "complex"
+    assessed_complexity, complexity_reasons = _assess_plan_complexity(plan, changes)
+    complexity_upgraded = False
+    if prev_complexity in {"light", "targeted"} and assessed_complexity == "complex":
+        effective_complexity = "complex"
+        complexity_upgraded = True
+    else:
+        effective_complexity = prev_complexity
+    metadata["title"] = title.strip()
+    metadata["status"] = spec["status"]
+    metadata["complexity"] = effective_complexity
+    write(folder / "spec.json", spec)
+    write(folder / "decisions.json", decisions_doc)
+    write(metadata_path, metadata)
+    result["complexity"] = effective_complexity
+    if complexity_upgraded:
+        result["complexity_upgraded"] = True
+        result["complexity_reasons"] = complexity_reasons
+        if (folder / "capsule-session.json").is_file() and not _capsule_session_finished(folder):
+            _append_capsule_events(workspace, item, [{
+                "event": "task_complexity_changed",
+                "complexity": "complex",
+                "previous_complexity": prev_complexity,
+                "reasons": complexity_reasons,
+            }])
+    validation = validate_item(workspace, item)
+    result["validation"] = validation
+    if not validation["ok"]:
+        return {"ok": False, "item": item, "validation": validation}
+
+    if final_delivery_sync:
+        result.update(status="delivered")
+        return result
+
+    if not confirm:
+        plan_sync = _capsule_live_command(argparse.Namespace(
+            workspace=workspace, item=item, sync_plan=True))
+        result.update(
+            status="draft",
+            waiting_for_confirmation=True,
+            next_action="ask_user_confirmation_then_run_apply_plan_confirm",
+            confirmation_summary={
+                "title": title.strip(),
+                "step_count": len(changes),
+                "pending_decisions_count": len(pending),
+                "pending_decisions": pending,
+                "modeling_warnings": modeling_warnings,
+                "steps": [
+                    {
+                        "id": str(change["id"]),
+                        "action": change.get("action"),
+                        "kind": change.get("kind") or "measure",
+                        "target": change.get("target") or change.get("name"),
+                        "folder": change.get("folder") or "",
+                    }
+                    for change in changes
+                ],
+            },
+            plan_sync=plan_sync,
+        )
+        if (plan_sync.get("reason") == "capsule_events_unacknowledged"
+                or (task_runtime.load_state(folder).get("visible_required")
+                    and not plan_sync.get("ok"))):
+            result.update(ok=False, error="Plan was saved, but the live capsule did not acknowledge it.")
+        return result
+
+    state = task_runtime.load_state(folder)
+    try:
+        task_runtime.assert_model_write_allowed(folder)
+    except ValueError as exc:
+        return dict(result, ok=False, reason=str(exc), status="draft")
+    spec["status"] = "in_progress"
+    metadata["status"] = "in_progress"
+    write(folder / "spec.json", spec)
+    write(metadata_path, metadata)
+
+    plan_sync = _capsule_live_command(argparse.Namespace(
+        workspace=workspace, item=item, sync_plan=True))
+    step_events = []
+    if resolved_engine == "te2":
+        for index, change in enumerate(changes):
+            step_id = str(change["id"])
+            step_events.append({
+                "event": "step_started",
+                "phase": "model",
+                "step_id": step_id,
+                "detail": {
+                    "action": change.get("action"),
+                    "target": change.get("target") or change.get("name"),
+                },
+            })
+    started_events = [
+        {"event": "phase_done", "phase": "plan",
+         "detail": {"summary_lines": [
+             f"方案已确认 · {len(changes)} 项",
+         ]}, "time": now()},
+        {"event": "phase_started", "phase": "model",
+         "detail": {"model_engine": resolved_engine,
+                    "summary_lines": [f"开始执行 · {len(changes)} 项"]},
+         "time": now()},
+        *step_events,
+    ]
+    started = _append_capsule_events(workspace, item, started_events)
+    requires_ui = state.get("visible_required", False)
+    if (started.get("reason") in {
+            "capsule_events_unacknowledged", "task_not_active",
+            "capsule_already_finished"}
+            or (requires_ui and not started.get("ok"))):
+        return dict(result, ok=False, capsule_event=started)
 
     if resolved_engine == "te2":
-        started = _append_capsule_events(workspace, item, [{
-            "event": "phase_started", "phase": "model",
-            "detail": {"model_engine": "te2"}, "time": now(),
-        }])
-        requires_ui = task_runtime.load_state(folder).get("visible_required", False)
-        if (started.get("reason") in {"capsule_events_unacknowledged", "task_not_active", "capsule_already_finished"}
-                or (requires_ui and not started.get("ok"))):
-            return dict(result, ok=False, capsule_event=started)
         try:
             with task_runtime.model_writer_lock(engine_config):
                 # Re-read after obtaining the writer lock. A stop or mode change
@@ -1678,13 +1965,62 @@ def apply_plan(
             }
         result["model_result"] = engine_result
         result["ok"] = bool(engine_result.get("ok"))
+        result_items = {
+            str(entry.get("id")): entry
+            for entry in engine_result.get("items", [])
+            if entry.get("id")
+        }
+        step_results = []
+        for index, change in enumerate(changes, 1):
+            step_id = str(change.get("id") or "")
+            entry = result_items.get(step_id, {})
+            succeeded = entry.get("status") == "success"
+            step_result = {
+                "event": "step_done" if succeeded else "step_failed",
+                "step_id": step_id,
+                "detail": {"note": entry.get("message", "")} if succeeded
+                else {"note": entry.get("message") or engine_result.get("error", "model_write_failed")},
+            }
+            if not succeeded:
+                step_result["reason"] = (
+                    entry.get("message") or engine_result.get("error")
+                    or "model_write_failed")
+            step_results.extend([
+                step_result,
+                {
+                    "event": "phase_progress",
+                    "phase": "model",
+                    "done": index,
+                    "total": len(changes),
+                    "message": f"{index}/{len(changes)} 步完成",
+                    "detail": {"summary_lines": [f"{index}/{len(changes)} 步完成"]},
+                },
+            ])
+        if step_results:
+            step_delivery = _append_capsule_events(workspace, item, step_results)
+            result["step_events"] = step_delivery
+            if step_delivery.get("reason") == "capsule_events_unacknowledged":
+                result.update(
+                    ok=False,
+                    error="Model result is recorded, but step progress was not acknowledged. Do not reapply model changes.",
+                )
+        action_counts = {
+            action: sum(
+                1 for change in changes
+                if change.get("action") == action
+                and result_items.get(str(change.get("id")), {}).get("status") == "success"
+            )
+            for action in ("add", "modify", "remove")
+        }
         capsule_detail = {
             "model_engine": "te2", "execution_mode": "real", "inflight_result": True,
             "model_result": engine_result,
+            "bpa_violations": int(engine_result.get("bpa_violations", 0) or 0),
             "summary_lines": [
-                f"模型执行: {'通过' if engine_result.get('ok') else '失败'}",
-                f"TE2 修改: {engine_result.get('applied_count', 0)} 项",
-                f"BPA 违规: {engine_result.get('bpa_violations', 0)} 项",
+                "新增 {} · 修改 {} · 删除 {} · TMDL 校验{}".format(
+                    action_counts["add"], action_counts["modify"],
+                    action_counts["remove"],
+                    "通过" if engine_result.get("ok") else "失败"),
             ],
         }
         capsule_event_result = _append_capsule_events(workspace, item, [
@@ -1701,6 +2037,9 @@ def apply_plan(
         if capsule_event_result.get("reason") == "capsule_events_unacknowledged":
             result["ok"] = False
             result["error"] = "Model result is recorded, but UI delivery failed. Do not reapply model changes."
+    else:
+        result["waiting_for_model_execution"] = True
+        result["plan_sync"] = plan_sync
     return result
 
 
@@ -1752,7 +2091,7 @@ def run_diff_inventory(workspace, baseline_path=None):
     if not Path(baseline_path).is_file():
         raise ValueError(
             f"Baseline inventory not found: {baseline_path}. "
-            "Copy a known-good inventory.json to inventory.baseline.json first, "
+            "Run 'pbi_workbench.py refresh <workspace> --save-baseline' first, "
             "or pass an explicit baseline path."
         )
     baseline = read_json(Path(baseline_path))
@@ -1771,8 +2110,6 @@ def load_glossary_terms(workspace, folder, base_words, extra_glossary=None):
         workspace / "glossary.json",
         folder / "glossary.json",
         script_dir / "glossary.json",
-        script_dir / "Skills" / "glossary.json",
-        script_dir / "Skills" / "pbi-dev-workflow" / "glossary.json",
     ]
     if extra_glossary is not None:
         raw_candidates.append(extra_glossary)
@@ -3062,14 +3399,55 @@ def _capsule_log(control_id):
         return subprocess.DEVNULL
 
 
-def _capsule_qt_runtime():
-    runtime = Path(__file__).resolve().parent / ".venv" / "Scripts" / "pythonw.exe"
-    if runtime.is_file():
-        return runtime
-    runtime = Path(__file__).resolve().parent / ".venv" / "Scripts" / "python.exe"
-    if runtime.is_file():
-        return runtime
+def _capsule_qt_runtime(windowed=True):
+    names = ("pythonw.exe", "python.exe") if windowed else ("python.exe", "pythonw.exe")
+    for name in names:
+        runtime = Path(__file__).resolve().parent / ".venv" / "Scripts" / name
+        if runtime.is_file():
+            return runtime
     return Path(sys.executable)
+
+
+def _hub_command(args):
+    """Run the Windows Qt hub in standby mode as a persistent daemon process."""
+    if os.environ.get("PBI_WORKBENCH_NO_UI") == "1":
+        return {"ok": False, "reason": "ui_disabled"}
+    if sys.platform != "win32":
+        return {"ok": False, "reason": "windows_only"}
+    helper, transport = _capsule_renderer()
+    if helper is None or transport != "spool-qt":
+        return {"ok": False, "reason": "qt_hub_unavailable"}
+    runtime = _capsule_qt_runtime(windowed=False)
+    timeout = max(0.5, float(getattr(args, "wait_ready", 12.0)))
+    token = uuid.uuid4().hex
+    with tempfile.TemporaryDirectory(prefix="pbi-hub-standby-") as tmp_dir:
+        ready_file = Path(tmp_dir) / "ready.json"
+        argv = [
+            str(runtime), str(helper), "--standby",
+            "--ready-file", str(ready_file), "--ready-token", token,
+        ]
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
+        deadline = time.monotonic() + timeout
+        ack = None
+        while time.monotonic() < deadline:
+            try:
+                data = read_json(ready_file)
+                if (data.get("ok") is True and data.get("token") == token
+                        and data.get("protocol") == 2 and data.get("standby") is True):
+                    ack = data
+                    break
+            except (OSError, ValueError):
+                pass
+            if proc.poll() is not None:
+                break
+            threading.Event().wait(0.05)
+        if ack is None:
+            if proc.poll() is None:
+                proc.terminate()
+            return {"ok": False, "reason": "hub_ready_timeout"}
+    print(json.dumps({"ok": True, "hub": "listening", "standby": True, "pid": proc.pid},
+                     ensure_ascii=False), flush=True)
+    return {"ok": True, "exit_code": proc.wait()}
 
 
 def _wait_capsule_ready(ready_file, token, item, spool, timeout=12.0):
@@ -3181,12 +3559,19 @@ def launch_capsule_replay(events_path):
     if helper is None:
         return False
     if transport in {"spool", "spool-qt"}:
+        is_qt = Path(helper).name == "pbi_capsule_qt.py"
+        ready_file = None
+        token = None
+        extra = ["--replay", str(path(events_path))]
+        if is_qt:
+            token = uuid.uuid4().hex
+            ready_file = CONTROL_DIR / ("replay-" + token + ".ready.json")
+            extra += ["--ready-file", str(ready_file), "--ready-token", token]
         argv = _capsule_argv(
-            "replay", None, None, ["--replay", str(path(events_path))],
-            helper=helper)
+            "replay", None, None, extra, helper=helper)
         if argv is None:
             return False
-        if sys.platform == "win32" and Path(helper).name == "pbi_capsule_qt.py":
+        if sys.platform == "win32" and is_qt:
             argv[0] = str(_capsule_qt_runtime())
         log = _capsule_log("replay")
         creationflags = 0
@@ -3197,6 +3582,12 @@ def launch_capsule_replay(events_path):
             subprocess.Popen(
                 argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=log, creationflags=creationflags, close_fds=True)
+            if is_qt:
+                _wait_capsule_ready(ready_file, token, None, "")
+                try:
+                    ready_file.unlink()
+                except FileNotFoundError:
+                    pass
             return True
         except OSError:
             return False
@@ -3372,6 +3763,84 @@ def _append_capsule_events(workspace, item, events):
     return result
 
 
+def _collect_known_step_ids(folder):
+    """Collect known step IDs from plan.json and capsule-live.jsonl.
+
+    Returns (all_step_ids, model_step_ids).
+    """
+    all_ids = set()
+    model_ids = set()
+    plan = _load_plan(folder)
+    for work_item in plan.get("work_items") or []:
+        if not isinstance(work_item, dict):
+            continue
+        wphase = normalize_phase(work_item.get("phase") or "model")
+        groups = list(work_item.get("categories") or [])
+        groups.append({"steps": work_item.get("steps") or [], "phase": wphase})
+        for group in groups:
+            if not isinstance(group, dict):
+                continue
+            gphase = normalize_phase(group.get("phase") or wphase)
+            for step in group.get("steps") or []:
+                if not isinstance(step, dict):
+                    continue
+                sid = str(step.get("id") or step.get("name") or step.get("target") or "").strip()
+                if not sid:
+                    continue
+                sphase = normalize_phase(step.get("execution_phase") or step.get("phase") or gphase)
+                all_ids.add(sid)
+                if sphase == "model":
+                    model_ids.add(sid)
+    live = folder / "capsule-live.jsonl"
+    if live.is_file():
+        try:
+            for line in live.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                ev = json.loads(line)
+                if ev.get("event") == "step_planned":
+                    st = ev.get("step") or {}
+                    sid = str(st.get("id") or st.get("name") or st.get("target") or "").strip()
+                    if sid:
+                        all_ids.add(sid)
+                        sphase = normalize_phase(st.get("execution_phase") or st.get("phase") or "model")
+                        if sphase == "model":
+                            model_ids.add(sid)
+        except (OSError, ValueError):
+            pass
+    return all_ids, model_ids
+
+
+def _parse_checklist_payload(args):
+    """Validate --checklist / --checklist-file items for the collapsed capsule."""
+    raw = getattr(args, "checklist", None)
+    checklist_file = getattr(args, "checklist_file", None)
+    if checklist_file:
+        data = read_json(checklist_file)
+    elif raw is not None:
+        data = json.loads(raw)
+    else:
+        return None
+    if not isinstance(data, list):
+        raise ValueError("checklist must be a JSON array.")
+    valid_statuses = {"pending", "in_progress", "done", "failed", "skipped"}
+    cleaned = []
+    for index, entry in enumerate(data):
+        if not isinstance(entry, dict):
+            raise ValueError(f"checklist[{index}] must be an object.")
+        title = str(entry.get("title") or "").strip()
+        if not title:
+            raise ValueError(f"checklist[{index}].title must be non-empty.")
+        status = str(entry.get("status") or "pending").strip()
+        if status not in valid_statuses:
+            raise ValueError(f"checklist[{index}].status must be one of {sorted(valid_statuses)}.")
+        item = {"title": title, "status": status}
+        if entry.get("badge"):
+            item["badge"] = str(entry["badge"]).strip()
+        cleaned.append(item)
+    return cleaned
+
+
 def _capsule_live_command(args):
     """Maintain one event stream across separate agent/MCP tool calls."""
     if not args.workspace or not args.item:
@@ -3390,7 +3859,25 @@ def _capsule_live_command(args):
         finally:
             PROGRESS.set_event_sink(previous_sink)
             PROGRESS.set_event_writer(previous_writer)
-        return _append_capsule_events(args.workspace, args.item, plan_events)
+        comparable = [
+            {k: v for k, v in ev.items() if k != "time"}
+            for ev in plan_events
+        ]
+        digest = hashlib.sha256(
+            json.dumps(comparable, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        sig_path = folder / "plan-sync-signature.json"
+        if live.is_file() and live.stat().st_size > 0 and sig_path.is_file():
+            try:
+                prev_sig = read_json(sig_path)
+            except (OSError, ValueError):
+                prev_sig = {}
+            if isinstance(prev_sig, dict) and prev_sig.get("sha256") == digest:
+                return {"ok": True, "skipped": True, "reason": "plan_unchanged"}
+        appended = _append_capsule_events(args.workspace, args.item, plan_events)
+        if appended.get("ok"):
+            write(sig_path, {"sha256": digest, "updated_at": now()})
+        return appended
     if getattr(args, "resume", False):
         session_file = folder / "capsule-session.json"
         if not session_file.is_file():
@@ -3411,7 +3898,7 @@ def _capsule_live_command(args):
         consumed = _append_capsule_events(args.workspace, args.item, [resumed_event])
         return {"ok": bool(consumed.get("ok")), "resumed": True,
                 "receipt": capsule.receipt, "consumed": consumed}
-    if args.live_start:
+    if getattr(args, "live_start", False):
         prior_session = any((folder / name).exists() for name in (
             "capsule-live.jsonl", "capsule-session.json", "task-events.json"))
         if prior_session:
@@ -3424,8 +3911,10 @@ def _capsule_live_command(args):
         capsule = start_capsule_process("agent-task", args.workspace, args.item)
         if capsule is None:
             return {"ok": False, "reason": "capsule_unavailable"}
+        item_complexity = metadata.get("complexity") if metadata.get("complexity") in COMPLEXITY_LEVELS else "complex"
         events = [{"event": "task_started", "item": args.item,
                    "task_mode": task_runtime.load_state(folder)["task_mode"],
+                   "complexity": item_complexity,
                    "title": metadata.get("title", args.item),
                    "workspace": str(args.workspace), "time": now()}]
         plan = _load_plan(folder)
@@ -3435,7 +3924,7 @@ def _capsule_live_command(args):
         }
         events += [{"event": "phase_planned", "phase": phase,
                     "detail": {"note": "尚未执行"}, "time": now()}
-                   for phase in get_effective_phase_order(planned_phases)]
+                   for phase in get_effective_phase_order(planned_phases, complexity=item_complexity)]
         with live.open("x", encoding="utf-8") as stream:
             for event in events:
                 line = json.dumps(event, ensure_ascii=False) + "\n"
@@ -3462,50 +3951,154 @@ def _capsule_live_command(args):
                 stream.write(json.dumps(event, ensure_ascii=False) + "\n")
         write(folder / "task-events.json", {"version": 1, "events": events})
         consumed = _append_capsule_events(args.workspace, args.item, [{
-            "event": "phase_progress", "phase": "init", "message": "任务已接收，等待门禁检查",
+            "event": "task_ready", "message": "任务已接收，等待门禁检查",
         }]) if getattr(capsule, "receipt", None) else {"ok": True}
         return {"ok": bool(consumed.get("ok")), "live": str(live),
                 "receipt": getattr(capsule, "receipt", None), "consumed": consumed}
 
+    checklist_steps = None
+    if getattr(args, "checklist", None) is not None or getattr(args, "checklist_file", None):
+        try:
+            checklist_steps = _parse_checklist_payload(args)
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "reason": "invalid_checklist", "error": str(exc)}
+    focus_text = getattr(args, "focus", None)
+
+    if checklist_steps is not None:
+        payload = {"event": "checklist_updated", "steps": checklist_steps}
+        if focus_text:
+            payload["focus"] = str(focus_text)
+        return _append_capsule_events(args.workspace, args.item, [payload])
+    if focus_text is not None and not getattr(args, "step", None) and not getattr(args, "phase_status", None):
+        return _append_capsule_events(args.workspace, args.item, [
+            {"event": "focus_updated", "focus": str(focus_text)},
+        ])
+
     if getattr(args, "step", None):
         status = getattr(args, "status", None)
-        if status not in {"done", "failed", "manual"}:
+        if status not in {"started", "done", "failed", "manual"}:
             return {"ok": False, "reason": "step_status_required"}
         reason = getattr(args, "reason", None)
-        if status != "done" and not reason:
+        if status in {"failed", "manual"} and not reason:
             return {"ok": False, "reason": "step_reason_required"}
-        event = {"done": "step_done", "failed": "step_failed",
-                 "manual": "step_manual"}[status]
-        detail = {"note": reason} if reason else {}
         step_ids = args.step if isinstance(args.step, (list, tuple)) else [args.step]
+        next_step = getattr(args, "next_step", None)
+        if next_step is not None:
+            next_step = str(next_step).strip()
+            if not next_step:
+                next_step = None
+        if next_step is not None and status != "done":
+            return {"ok": False, "reason": "next_step_requires_done_status"}
+        known_ids, model_step_ids = _collect_known_step_ids(folder)
+        if known_ids:
+            unknown = [sid for sid in step_ids if sid not in known_ids]
+            if next_step is not None and next_step not in known_ids:
+                unknown.append(next_step)
+            if unknown:
+                return {
+                    "ok": False,
+                    "reason": "unknown_step_id",
+                    "unknown_step_ids": unknown,
+                    "known_step_ids": sorted(known_ids),
+                }
+        event = {"started": "step_started", "done": "step_done",
+                 "failed": "step_failed", "manual": "step_manual"}[status]
+        detail = {"note": reason} if reason else {}
         payloads = []
         for step_id in step_ids:
             payload = {"event": event, "step_id": step_id}
             if detail:
                 payload["detail"] = detail
-            if status != "done":
+            if status in {"failed", "manual"}:
                 payload["reason"] = reason
             payloads.append(payload)
+        if model_step_ids and status in {"done", "failed", "manual"}:
+            done_ids = set()
+            if live.is_file():
+                try:
+                    for line in live.read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        ev = json.loads(line)
+                        ev_kind = ev.get("event")
+                        ev_sid = ev.get("step_id")
+                        if ev_sid in model_step_ids:
+                            if ev_kind == "step_done":
+                                done_ids.add(ev_sid)
+                            elif ev_kind in {"step_started", "step_failed", "step_manual"}:
+                                done_ids.discard(ev_sid)
+                except (OSError, ValueError):
+                    pass
+            for step_id in step_ids:
+                if step_id in model_step_ids:
+                    if status == "done":
+                        done_ids.add(step_id)
+                    else:
+                        done_ids.discard(step_id)
+            done_count = len(done_ids)
+            total_count = len(model_step_ids)
+            payloads.append({
+                "event": "phase_progress",
+                "phase": "model",
+                "done": done_count,
+                "total": total_count,
+                "message": f"{done_count}/{total_count} 步完成",
+                "detail": {"summary_lines": [f"{done_count}/{total_count} 步完成"]},
+            })
+        if focus_text is not None:
+            payloads.append({"event": "focus_updated", "focus": str(focus_text)})
+        if next_step is not None:
+            payloads.append({"event": "step_started", "step_id": next_step})
     elif getattr(args, "phase_status", None):
         status = args.phase_status
         if not args.phase:
             return {"ok": False, "reason": "phase_required"}
-        if status not in {"done", "failed", "manual"}:
+        if status not in {"started", "done", "failed", "manual"}:
             return {"ok": False, "reason": "invalid_phase_status"}
-        event = {"done": "phase_done", "failed": "phase_failed",
-                 "manual": "phase_manual"}[status]
+        event = {"started": "phase_started", "done": "phase_done",
+                 "failed": "phase_failed", "manual": "phase_manual"}[status]
         payload = {"event": event, "phase": normalize_phase(args.phase)}
-        if status != "done":
-            reason = getattr(args, "reason", None)
+        detail = {}
+        phase_title = getattr(args, "phase_title", None)
+        after_phase = getattr(args, "after", None)
+        reason = getattr(args, "reason", None)
+        if phase_title:
+            payload["title"] = str(phase_title)
+            detail["phase_title"] = str(phase_title)
+        if after_phase:
+            norm_after = normalize_phase(str(after_phase))
+            payload["after"] = norm_after
+            detail["after"] = norm_after
+        if status in {"failed", "manual"}:
             if not reason:
                 return {"ok": False, "reason": "phase_reason_required"}
             payload["reason"] = reason
+        elif reason:
+            payload["reason"] = reason
+            detail["summary_lines"] = [str(reason)]
+        if detail:
+            payload["detail"] = detail
     elif getattr(args, "finish", False):
         state = task_runtime.load_state(folder)
         if state["task_mode"] == "simulation":
             return {"ok": False, "reason": "use_task_finish_simulation"}
+        outputs = _discover_task_outputs(
+            args.workspace, folder,
+            started_ts=_task_started_timestamp(folder), finished_ts=time.time(),
+        )
         task_runtime.update_state(folder, state="finished", reason="capsule_finish")
-        payload = {"event": "task_finished", "ok": True}
+        payloads = []
+        if outputs:
+            payloads.append({
+                "event": "phase_done",
+                "phase": "output",
+                "detail": {
+                    "summary_lines": [f"自动归集 {len(outputs)} 个产出文件"],
+                    "outputs": outputs,
+                },
+            })
+        payloads.append({"event": "task_finished", "ok": True})
+        return _append_capsule_events(args.workspace, args.item, payloads)
     elif getattr(args, "event_file", None):
         source_payload = read_json(args.event_file)
         events = source_payload if isinstance(source_payload, list) else [source_payload]
@@ -3513,7 +4106,8 @@ def _capsule_live_command(args):
                    "phase_started", "phase_done", "phase_failed", "phase_manual",
                    "phase_progress", "step_started", "step_done", "step_failed",
                    "step_manual", "task_finished", "task_paused", "task_stopped",
-                   "task_mode_changed", "task_resumed"}
+                   "task_mode_changed", "task_complexity_changed",
+                   "task_resumed", "task_ready", "checklist_updated", "focus_updated"}
         if any(not isinstance(event, dict) or event.get("event") not in allowed
                for event in events):
             return {"ok": False, "reason": "invalid_live_event"}
@@ -3530,7 +4124,10 @@ def _capsule_command(args):
     if (getattr(args, "live_start", False) or getattr(args, "resume", False)
             or getattr(args, "sync_plan", False) or getattr(args, "event_file", None)
             or getattr(args, "step", None) or getattr(args, "phase_status", None)
-            or getattr(args, "finish", False)):
+            or getattr(args, "finish", False)
+            or getattr(args, "checklist", None) is not None
+            or getattr(args, "checklist_file", None)
+            or getattr(args, "focus", None) is not None):
         return _capsule_live_command(args)
     if args.replay:
         target = path(args.replay)
@@ -3590,6 +4187,223 @@ def _execute_with_capsule_reporting(workspace, item, phase, operation, detail_bu
     return result
 
 
+_INTERNAL_WORK_ITEM_FILES = {
+    "item.json", "plan.json", "spec.json", "decisions.json",
+    "delivery.json", "execution.json", "context.md", "task-events.json",
+    "capsule-live.jsonl", "capsule-session.json", "capsule-consumed.json",
+    "plan-sync-signature.json", "headless-events.jsonl", "self-checks.json",
+    "run.json", "reconciliation.json", ".execution.lock",
+}
+_INTERNAL_WORK_ITEM_DIRS = {
+    "runs", "snapshots", "te2_backups", "__pycache__", ".git", ".venv", "node_modules",
+}
+_NOISE_OUTPUT_SUFFIXES = (".out.txt", ".err.txt", ".log", ".tmp", ".lock", ".bak")
+_WORK_ITEM_OUTPUT_EXTS = {
+    ".csx", ".ps1", ".py", ".dax", ".sql", ".md", ".csv", ".xlsx", ".xls",
+    ".json", ".html", ".htm", ".pdf", ".txt", ".svg", ".png",
+}
+_PROJECT_OUTPUT_EXTS = {
+    ".md", ".xlsx", ".xls", ".csv", ".html", ".htm", ".pdf",
+    ".csx", ".dax", ".sql", ".ps1", ".py", ".svg", ".png",
+}
+
+
+def _infer_output_purpose(file_path: Path) -> str:
+    """Infer a short Chinese description of a deliverable file without LLM tokens."""
+    ext = file_path.suffix.lower()
+    name_l = file_path.name.lower()
+    try:
+        if ext in {".xlsx", ".xls"}:
+            return "Excel 数据/配置工作簿"
+        if ext == ".pdf":
+            return "PDF 说明/交付文档"
+        if ext in {".png", ".svg", ".jpg", ".jpeg"}:
+            return "视觉示意图/参考截图"
+        head = file_path.read_text(encoding="utf-8-sig", errors="replace")[:4096]
+    except OSError:
+        return "任务产出文件"
+
+    lines = [ln.strip() for ln in head.splitlines() if ln.strip()]
+    if ext == ".md":
+        for ln in lines:
+            if ln.startswith("#"):
+                txt = ln.lstrip("#").strip(" *`>-:")
+                if txt:
+                    return txt[:44]
+        for ln in lines:
+            if not ln.startswith("---"):
+                return ln.strip(" *`>-")[:44] or "Markdown 说明文档"
+        return "Markdown 说明文档"
+    if ext in {".html", ".htm"}:
+        m = re.search(r"<title[^>]*>(.*?)</title>", head, re.I | re.S) or re.search(r"<h1[^>]*>(.*?)</h1>", head, re.I | re.S)
+        if m:
+            txt = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", m.group(1))).strip()
+            if txt:
+                return txt[:44]
+        return "HTML 交互/展示页面"
+    if ext in {".csx", ".ps1", ".py", ".dax", ".sql"}:
+        defaults = {
+            ".csx": "Tabular Editor C# 建模脚本",
+            ".ps1": "PowerShell 自动化/校验脚本",
+            ".py": "Python 自动化脚本",
+            ".dax": "DAX 查询/核验脚本",
+            ".sql": "SQL 查询/建表脚本",
+        }
+        prefixes = ("//", "#", "--", "/*")
+        for ln in lines[:12]:
+            for pre in prefixes:
+                if ln.startswith(pre):
+                    comment = ln[len(pre):].strip(" */#-=")
+                    if comment and not comment.startswith("!"):
+                        return comment[:44]
+        return defaults[ext]
+    if ext == ".csv":
+        try:
+            row_iter = csv.reader(head.splitlines())
+            header = next(row_iter, [])
+            cols = [c.strip() for c in header if c.strip()]
+            total_lines = max(0, sum(1 for ln in file_path.read_text(encoding="utf-8-sig", errors="replace").splitlines() if ln.strip()) - 1)
+            if cols:
+                preview = ", ".join(cols[:3]) + ("..." if len(cols) > 3 else "")
+                return f"CSV 数据（{len(cols)} 列 · {total_lines} 行：{preview}）"[:48]
+        except Exception:
+            pass
+        return "CSV 结构化数据表"
+    if ext == ".json":
+        if "vega" in head.lower() or "vl" in name_l or "deneb" in name_l:
+            return "Deneb / Vega-Lite 视觉配置 JSON"
+        if "payload" in name_l:
+            return "模型/脚本结构化参数载荷 JSON"
+        return "结构化配置/数据 JSON"
+    if ext == ".txt":
+        for ln in lines[:5]:
+            if len(ln) >= 3 and not set(ln) <= set("-=_*"):
+                return ln[:44]
+        return "文本记录/核验输出"
+    return "任务产出文件"
+
+
+def _task_started_timestamp(folder: Path) -> float | None:
+    for fname in ("task-events.json", "capsule-live.jsonl"):
+        p = folder / fname
+        if not p.is_file():
+            continue
+        try:
+            if fname.endswith(".json"):
+                events = read_json(p).get("events") or []
+            else:
+                events = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+            for ev in events:
+                if ev.get("event") == "task_started":
+                    ts = parse_event_time(ev.get("time"))
+                    if ts is not None:
+                        return ts
+        except (OSError, ValueError):
+            continue
+    item_file = folder / "item.json"
+    if item_file.is_file():
+        try:
+            return item_file.stat().st_ctime
+        except OSError:
+            pass
+    return None
+
+
+def _discover_task_outputs(workspace: Path, folder: Path, *, started_ts: float | None = None, finished_ts: float | None = None) -> list[dict]:
+    """Deterministically discover deliverable files produced during a task without LLM calls."""
+    results: list[dict] = []
+    seen_paths: set[str] = set()
+
+    def _add_file(fp: Path, *, rel_path: str, source: str):
+        try:
+            resolved = str(fp.resolve())
+        except OSError:
+            resolved = str(fp)
+        key = os.path.normcase(resolved)
+        if key in seen_paths or not fp.is_file():
+            return
+        seen_paths.add(key)
+        try:
+            size = fp.stat().st_size
+        except OSError:
+            size = 0
+        results.append({
+            "name": fp.name,
+            "path": resolved,
+            "rel_path": rel_path,
+            "ext": fp.suffix.lstrip(".").upper() or "FILE",
+            "source": source,
+            "purpose": _infer_output_purpose(fp),
+            "size": size,
+        })
+
+    # 1. Work-item directory artifacts (excluding internal framework files/dirs/logs)
+    if folder.is_dir():
+        for root_str, dirnames, filenames in os.walk(folder):
+            root_path = Path(root_str)
+            rel_dir = root_path.relative_to(folder)
+            if len(rel_dir.parts) >= 2:
+                dirnames[:] = []
+            else:
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if d not in _INTERNAL_WORK_ITEM_DIRS
+                    and not d.startswith(".")
+                    and not d.endswith((".SemanticModel", ".Report"))
+                )
+            for fname in sorted(filenames):
+                fname_l = fname.lower()
+                if root_path == folder and fname in _INTERNAL_WORK_ITEM_FILES:
+                    continue
+                if fname_l.endswith(_NOISE_OUTPUT_SUFFIXES):
+                    continue
+                fp = root_path / fname
+                if fp.suffix.lower() not in _WORK_ITEM_OUTPUT_EXTS:
+                    continue
+                _add_file(fp, rel_path=fp.relative_to(folder).as_posix(), source="工作项产出")
+
+    # 2. Project directory deliverables modified/created during task window
+    if started_ts is not None:
+        end_ts = finished_ts if finished_ts is not None else time.time()
+        win_start = started_ts - 5.0
+        win_end = end_ts + 5.0
+        try:
+            cfg = config(workspace)
+            proj_dir = Path(cfg["project"]).resolve() if cfg.get("project") else None
+        except (OSError, ValueError):
+            proj_dir = None
+        if proj_dir and proj_dir.is_dir():
+            for root_str, dirnames, filenames in os.walk(proj_dir):
+                root_path = Path(root_str)
+                rel_dir = root_path.relative_to(proj_dir)
+                if len(rel_dir.parts) >= 3:
+                    dirnames[:] = []
+                else:
+                    dirnames[:] = sorted(
+                        d for d in dirnames
+                        if d not in _INTERNAL_WORK_ITEM_DIRS
+                        and not d.startswith(".")
+                        and not d.endswith((".SemanticModel", ".Report"))
+                    )
+                for fname in sorted(filenames):
+                    fname_l = fname.lower()
+                    if fname_l.endswith(_NOISE_OUTPUT_SUFFIXES):
+                        continue
+                    fp = root_path / fname
+                    if fp.suffix.lower() not in _PROJECT_OUTPUT_EXTS:
+                        continue
+                    try:
+                        st = fp.stat()
+                        mtime = max(st.st_mtime, st.st_ctime)
+                    except OSError:
+                        continue
+                    if win_start <= mtime <= win_end:
+                        _add_file(fp, rel_path=fp.relative_to(proj_dir).as_posix(), source="项目文档")
+
+    results.sort(key=lambda item: (0 if item["source"] == "项目文档" else 1, item["name"].lower()))
+    return results[:30]
+
+
 def _task_command(args):
     """One explicit lifecycle entry point; never touches a business model."""
     folder = item_dir(args.workspace, args.item)
@@ -3599,7 +4413,8 @@ def _task_command(args):
             if not args.title:
                 raise ValueError("A new task requires --title.")
             new_item(args.workspace, args.item, args.title,
-                     task_mode=args.task_mode or "real")
+                     task_mode=args.task_mode or "real",
+                     complexity=getattr(args, "complexity", None) or "complex")
         current = task_runtime.load_state(folder)
         if current["state"] in task_runtime.TERMINAL_STATES:
             raise ValueError("This task has ended. Create a new item instead of silently reopening it.")
@@ -3609,6 +4424,7 @@ def _task_command(args):
             current = task_runtime.update_state(
                 folder, state="paused", visible_required=True,
                 expected_revision=current["revision"], reason="waiting_for_visible_capsule")
+        is_fresh_start = not (folder / "capsule-session.json").exists()
         if args.headless:
             session_path = folder / "capsule-session.json"
             if not session_path.exists():
@@ -3617,9 +4433,12 @@ def _task_command(args):
                 (folder / "capsule-live.jsonl").touch(exist_ok=False)
                 write(session_path, {"spool": str(spool), "headless": True,
                                      "consumption_ack": False})
+                item_meta = read_json(folder / "item.json")
+                item_cx = item_meta.get("complexity") if item_meta.get("complexity") in COMPLEXITY_LEVELS else "complex"
                 result = _append_capsule_events(args.workspace, args.item, [{
                     "event": "task_started", "task_mode": current["task_mode"],
-                    "title": read_json(folder / "item.json")["title"],
+                    "complexity": item_cx,
+                    "title": item_meta["title"],
                 }])
             else:
                 if not read_json(session_path).get("headless"):
@@ -3632,12 +4451,16 @@ def _task_command(args):
                 raise ValueError("Headless sessions cannot claim UI readiness. Start a new visible task.")
             result = _capsule_live_command(argparse.Namespace(
                 workspace=args.workspace, item=args.item,
-                live_start=not session_path.exists(), resume=session_path.exists(), force=False))
+                live_start=is_fresh_start, resume=not is_fresh_start, force=False))
         if result.get("ok"):
             task_runtime.update_state(folder, state="active", reason="explicit_start",
                                       expected_revision=current["revision"])
-            result["resumed_event"] = _append_capsule_events(args.workspace, args.item, [{
-                "event": "task_resumed", "reason": "explicit_start"}])
+            notice = (
+                {"event": "task_ready", "message": "任务已就绪，等待门禁检查"}
+                if is_fresh_start
+                else {"event": "task_resumed", "reason": "explicit_start"}
+            )
+            result["resumed_event"] = _append_capsule_events(args.workspace, args.item, [notice])
             if not result["resumed_event"].get("ok"):
                 result["ok"] = False
         return result
@@ -3700,12 +4523,182 @@ def _task_command(args):
     if action == "finish":
         if current["task_mode"] == "simulation":
             raise ValueError("Use finish-simulation for simulated completion.")
+        manifest = task_runtime.delivery_manifest(folder, args.item)
+        phases_map = manifest.get("phases") or {}
+        failed_phases = [
+            ph for ph, info in phases_map.items()
+            if info.get("status") == "failed"
+        ]
+        check_status = ((phases_map.get("check") or {}).get("status")) or "pending"
+        check_executed = check_status != "pending"
+        uncompleted = manifest.get("uncompleted_steps") or []
+        warnings = []
+        if failed_phases:
+            warnings.append(f"存在失败阶段: {', '.join(failed_phases)}")
+        if uncompleted:
+            warnings.append(f"仍有未完成步骤: {', '.join(uncompleted)}")
+        if current["task_mode"] == "real" and not check_executed:
+            warnings.append("核心核验阶段 check 尚未执行（无基准对账或源表自洽核验入账）")
+        outputs = _discover_task_outputs(
+            args.workspace, folder,
+            started_ts=_task_started_timestamp(folder), finished_ts=time.time(),
+        )
         task_runtime.update_state(folder, state="finished", reason=reason)
-        report = _append_capsule_events(args.workspace, args.item, [{
-            "event": "task_finished", "ok": True, "reason": reason}])
-        return {"ok": bool(report.get("ok")), "capsule": report,
-                "delivery": task_runtime.save_manifest(folder, args.item)}
+        finish_events = []
+        if outputs:
+            finish_events.append({
+                "event": "phase_done",
+                "phase": "output",
+                "detail": {
+                    "summary_lines": [f"自动归集 {len(outputs)} 个产出文件"],
+                    "outputs": outputs,
+                },
+            })
+        finish_event = {
+            "event": "task_finished",
+            "ok": not failed_phases,
+            "check_executed": True if current["task_mode"] != "real" else check_executed,
+            "reason": reason,
+        }
+        if warnings:
+            finish_event["warnings"] = warnings
+        finish_events.append(finish_event)
+        report = _append_capsule_events(args.workspace, args.item, finish_events)
+        delivery = task_runtime.save_manifest(folder, args.item)
+        res = {"ok": bool(report.get("ok")), "capsule": report, "delivery": delivery}
+        if outputs:
+            res["outputs"] = outputs
+        if warnings:
+            res["warnings"] = warnings
+        return res
     raise ValueError("Unknown task action.")
+
+
+def run_dax(workspace, query=None, *, query_file=None, server=None, timeout=60, out_csv=None, item=None, check_name=None):
+    """Run a DAX query via dscmd, optionally exporting UTF-8-SIG CSV and logging self-checks."""
+    has_query = isinstance(query, str) and bool(query.strip())
+    has_file = query_file is not None
+    if has_query == has_file:
+        raise ValueError("Provide either inline DAX query or --query-file, not both or neither.")
+    if has_file:
+        qpath = Path(query_file)
+        if not qpath.is_file():
+            raise ValueError(f"DAX query file not found: {qpath}")
+        dax_text = qpath.read_text(encoding="utf-8-sig")
+        if not dax_text.strip():
+            raise ValueError(f"DAX query file is empty: {qpath}")
+    else:
+        dax_text = str(query)
+
+    result = dict(pbi_local_tools.run_dscmd_query(
+        config(workspace),
+        dax_text,
+        server,
+        timeout,
+    ))
+    rows = result.get("rows")
+    if rows is None:
+        rows = []
+    warnings = list(result.get("warnings") or [])
+    if re.search(r"\bFORMAT\s*\(", dax_text, re.IGNORECASE):
+        warnings.append(
+            "Query contains FORMAT(); formatted text may break numeric reconciliation."
+        )
+
+    columns = []
+    seen_cols = set()
+    if isinstance(rows, list):
+        for row in rows:
+            if isinstance(row, dict):
+                for col in row.keys():
+                    if col not in seen_cols:
+                        seen_cols.add(col)
+                        columns.append(col)
+
+    result["row_count"] = len(rows)
+    if columns:
+        result["columns"] = columns
+    if warnings:
+        result["warnings"] = warnings
+
+    if out_csv is not None:
+        if not rows:
+            raise ValueError("DAX query returned 0 rows; refusing to write empty CSV.")
+        if any(not isinstance(row, dict) for row in rows):
+            raise ValueError("DAX query rows must be JSON objects to export CSV.")
+        csv_path = Path(out_csv)
+        csv_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(csv_path, "w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=columns)
+            writer.writeheader()
+            for row in rows:
+                writer.writerow({col: row.get(col, "") for col in columns})
+        result["out_csv"] = str(csv_path)
+
+    if item:
+        folder = item_dir(workspace, item)
+        checks_file = folder / "checks" / "self-checks.json"
+        checks_file.parent.mkdir(parents=True, exist_ok=True)
+        if checks_file.is_file():
+            try:
+                doc = read_json(checks_file)
+            except (OSError, ValueError):
+                doc = {"checks": []}
+        else:
+            doc = {"checks": []}
+        if not isinstance(doc, dict) or not isinstance(doc.get("checks"), list):
+            doc = {"checks": []}
+        entry = {
+            "time": now(),
+            "name": (str(check_name).strip() if check_name else "DAX 自洽核验"),
+            "server": result.get("server") or str(server or ""),
+            "row_count": len(rows),
+            "columns": columns,
+            "out_csv": result.get("out_csv"),
+            "warnings": warnings,
+            "sample_rows": rows[:5] if isinstance(rows, list) else [],
+        }
+        doc["checks"].append(entry)
+        write(checks_file, doc)
+        result["self_check_recorded"] = True
+        result["self_checks_file"] = str(checks_file)
+        result["self_check_count"] = len(doc["checks"])
+
+        if (folder / "capsule-session.json").is_file() and not _capsule_session_finished(folder):
+            check_started = False
+            live_file = folder / "capsule-live.jsonl"
+            if live_file.is_file():
+                try:
+                    for line in live_file.read_text(encoding="utf-8").splitlines():
+                        if not line.strip():
+                            continue
+                        ev = json.loads(line)
+                        if normalize_phase(ev.get("phase")) == "check" and ev.get("event") in {
+                            "phase_started", "phase_done", "phase_progress", "phase_failed"
+                        }:
+                            check_started = True
+                            break
+                except (OSError, ValueError):
+                    pass
+            cap_events = []
+            if not check_started:
+                cap_events.append({"event": "phase_started", "phase": "check", "detail": {}})
+            count = len(doc["checks"])
+            cap_events.append({
+                "event": "phase_progress",
+                "phase": "check",
+                "done": count,
+                "total": count,
+                "message": f"已记录 {count} 项源表自洽核验",
+                "detail": {
+                    "summary_lines": [
+                        f"{item_entry['name']}（{item_entry['row_count']} 行）"
+                        for item_entry in doc["checks"][-5:]
+                    ],
+                },
+            })
+            result["capsule"] = _append_capsule_events(workspace, item, cap_events)
+    return result
 
 
 def _execute_command(args):
@@ -3729,7 +4722,14 @@ def _execute_command(args):
     if args.command == "init":
         return init(args.project, args.materials, args.workspace, args.pbip)
     if args.command == "refresh":
-        operation = lambda: refresh(args.workspace, status_only=args.status)
+        save_baseline = bool(getattr(args, "save_baseline", False))
+        update_baseline = bool(getattr(args, "update_baseline", False))
+        operation = lambda: refresh(
+            args.workspace,
+            status_only=args.status,
+            save_baseline=save_baseline,
+            update_baseline=update_baseline,
+        )
         if args.status or not args.item:
             return operation()
         def refresh_detail(result):
@@ -3752,8 +4752,15 @@ def _execute_command(args):
         return _task_command(args)
     if args.command == "new":
         result = new_item(args.workspace, args.item, args.title,
-                          task_mode=getattr(args, "task_mode", "real"))
-        if getattr(args, "start_capsule", False):
+                          task_mode=getattr(args, "task_mode", "real"),
+                          complexity=getattr(args, "complexity", None) or "complex")
+        want_capsule = bool(getattr(args, "start_capsule", False))
+        if (not want_capsule
+                and getattr(args, "complexity", None) == "complex"
+                and not getattr(args, "no_capsule", False)
+                and os.environ.get("PBI_WORKBENCH_NO_UI") != "1"):
+            want_capsule = True
+        if want_capsule:
             current = task_runtime.update_state(
                 item_dir(args.workspace, args.item), state="paused", visible_required=True,
                 reason="waiting_for_visible_capsule")
@@ -3792,7 +4799,8 @@ def _execute_command(args):
         return apply_plan(
             args.workspace, args.item, start_capsule=args.start_capsule,
             force=args.force, model_engine=args.model_engine, live=args.live,
-            bpa_rules=args.bpa_rules,
+            bpa_rules=args.bpa_rules, confirm=getattr(args, "confirm", False),
+            no_capsule=getattr(args, "no_capsule", False),
         )
     if args.command == "probe-values":
         return pbi_local_tools.probe_values(
@@ -3802,11 +4810,15 @@ def _execute_command(args):
             server=args.server,
         )
     if args.command == "run-dax":
-        return pbi_local_tools.run_dscmd_query(
-            config(args.workspace),
-            args.query,
-            server=args.server,
-            timeout=args.timeout,
+        return run_dax(
+            args.workspace,
+            getattr(args, "query", None),
+            query_file=getattr(args, "query_file", None),
+            server=getattr(args, "server", None),
+            timeout=getattr(args, "timeout", 60),
+            out_csv=getattr(args, "out_csv", None),
+            item=getattr(args, "item", None),
+            check_name=getattr(args, "check_name", None),
         )
     operation = lambda: reconcile(
         args.workspace, args.item, args.actual, args.baseline,
@@ -3841,6 +4853,159 @@ def _emit_v2_stage(stage, kind, detail=None):
     if kind == "manual":
         payload["reason"] = "visual_verified=false"
     PROGRESS._emit(payload)
+
+
+def _environment_target_files(project, pbip):
+    project = Path(project).resolve()
+    candidates = sorted(
+        file for file in project.glob("*.pbip")
+        if file.is_file() and not file.is_symlink()
+    )
+    target = Path(pbip) if pbip else (candidates[0] if len(candidates) == 1 else None)
+    if target is None:
+        raise ValueError(
+            "Select a PBIP with --pbip. Candidates: "
+            + str([file.name for file in candidates]))
+    if not target.is_absolute():
+        target = project / target
+    target = target.resolve()
+    if not target.is_file() or not inside(target, project):
+        raise ValueError(f"PBIP file is unavailable inside the project: {target}")
+    model_files = [
+        file for file in project.rglob("*.tmdl")
+        if file.is_file() and not file.is_symlink()
+        and not any(part in SKIP for part in file.relative_to(project).parts)
+    ]
+    return target, [target, *sorted(model_files)]
+
+
+def _file_has_exclusive_open_handle(file_path, *, retries=2, retry_delay=0.15):
+    """Return whether Windows reports a write-blocking lock for a target file.
+
+    Uses GENERIC_WRITE with FILE_SHARE_READ so benign read-only observers
+    (such as OneDrive sync, Defender scans, or editor previews that allow
+    shared writes) do not trigger false positives, and retries briefly to
+    absorb transient background scans.
+    """
+    if os.name != "nt":
+        return None
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create_file = kernel32.CreateFileW
+    create_file.argtypes = [
+        ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+        ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
+    ]
+    create_file.restype = ctypes.c_void_p
+    close_handle = kernel32.CloseHandle
+    close_handle.argtypes = [ctypes.c_void_p]
+    close_handle.restype = ctypes.c_int
+    invalid = ctypes.c_void_p(-1).value
+    # GENERIC_WRITE (0x40000000), FILE_SHARE_READ (1), OPEN_EXISTING (3), NORMAL (0x80)
+    for attempt in range(max(0, int(retries)) + 1):
+        handle = create_file(
+            str(file_path), 0x40000000, 1, None, 3, 0x80, None)
+        if handle != invalid:
+            close_handle(handle)
+            return False
+        error = ctypes.get_last_error()
+        if error in {32, 33}:
+            if attempt < retries:
+                time.sleep(retry_delay)
+                continue
+            return True
+        if error in {2, 3}:
+            return False
+        if error == 5:
+            # Read-only attribute or restricted ACL: verify whether file is readable without a sharing lock.
+            read_handle = create_file(
+                str(file_path), 0x80000000, 7, None, 3, 0x80, None)
+            if read_handle != invalid:
+                close_handle(read_handle)
+                return None
+            read_err = ctypes.get_last_error()
+            if read_err in {32, 33}:
+                if attempt < retries:
+                    time.sleep(retry_delay)
+                    continue
+                return True
+            return None
+        raise OSError(error, os.strerror(error), str(file_path))
+    return True
+
+
+def _environment_detail(project, materials, pbip, folder, include_preflight=False, *, live=False):
+    project = Path(project).resolve()
+    materials = Path(materials).resolve()
+    target, target_files = _environment_target_files(project, pbip)
+    docs = sorted({file.name for file in files(materials)})
+    state = task_runtime.load_state(folder)
+    mode_line = {
+        "real": "真实执行模式",
+        "simulation": "模拟执行模式",
+        "repair": "工具修复模式",
+    }[state["task_mode"]]
+    summary_lines = [f"已连接 {target.name}", mode_line]
+    if live:
+        summary_lines.append("实时连接模式（跳过磁盘 TMDL 占用检查）")
+    else:
+        file_statuses = [
+            (file_path, _file_has_exclusive_open_handle(file_path))
+            for file_path in target_files
+        ]
+        conflicts = [file_path.name for file_path, busy in file_statuses if busy is True]
+        if conflicts:
+            raise ValueError(
+                "目标 PBIP/TMDL 文件正被其他进程占用: " + "、".join(conflicts))
+        unknown = [file_path.name for file_path, busy in file_statuses if busy is None]
+        summary_lines.append(
+            "目标文件占用检查通过" if not unknown
+            else "部分目标文件占用状态无法确认: " + "、".join(unknown))
+    if include_preflight:
+        summary_lines.extend(
+            _preflight_summary_lines(project, folder.parent.parent, folder))
+    ws_root = folder.parent.parent
+    inv_file = ws_root / "index" / "powerbi" / "inventory.json"
+    manifest_file = ws_root / "sources" / "manifest.json"
+    if inv_file.is_file() and manifest_file.is_file():
+        try:
+            prev_manifest = read_json(manifest_file)
+            discovered = {
+                f.relative_to(materials).as_posix(): fingerprint(f)
+                for f in files(materials)
+            }
+            changed = (
+                set(discovered.keys()) != set(prev_manifest.keys())
+                or any(
+                    (prev_manifest.get(rel) or {}).get("sha256") != dig
+                    or (prev_manifest.get(rel) or {}).get("extractor") != EXTRACTOR
+                    for rel, dig in discovered.items()
+                )
+            )
+            summary_lines.append("索引状态：待刷新（素材有变更）" if changed else "索引状态：已最新（无需重刷）")
+        except (OSError, ValueError):
+            pass
+    else:
+        summary_lines.append("索引状态：待建立")
+    return {
+        "summary_lines": summary_lines,
+        "docs": docs,
+    }
+
+
+def _publish_environment_phase(workspace, item, detail=None, reason=None):
+    events = [{"event": "phase_started", "phase": "env", "time": now()}]
+    if reason:
+        events.append({
+            "event": "phase_failed", "phase": "env", "reason": reason,
+            "detail": {"summary_lines": ["环境检查未通过"], "docs": []},
+            "time": now(),
+        })
+    else:
+        events.append({
+            "event": "phase_done", "phase": "env", "detail": detail or {},
+            "time": now(),
+        })
+    return _append_capsule_events(workspace, item, events)
 
 
 def _preflight_summary_lines(project, workspace, folder):
@@ -3923,6 +5088,8 @@ def run_task(
     """
     PROGRESS.set_event_sink([])
     folder = item_dir(workspace, item)
+    if folder.is_dir():
+        PROGRESS.set_events_path(folder / "task-events.json")
     item_title = title
     if (folder / "item.json").is_file():
         try:
@@ -3934,24 +5101,38 @@ def run_task(
         _emit_v2_stage("scope", "started", {"mode": "light"})
     try:
         exists = (workspace / "workspace.json").is_file()
-        PROGRESS.phase_started("init", {
+        PROGRESS.phase_started("env", {
             "project": str(project), "materials": str(materials),
             "mode": "reuse_existing" if exists else "create_new",
         })
-        if exists:
-            config(workspace)  # reject a foreign/corrupt workspace before refresh
-        else:
-            init(project, materials, workspace, pbip)
+        try:
+            environment = _environment_detail(
+                project, materials, pbip, folder, include_preflight=True)
+            if exists:
+                config(workspace)  # reject a foreign/corrupt workspace before refresh
+            else:
+                init(project, materials, workspace, pbip)
+        except (OSError, ValueError) as exc:
+            reason = str(exc)
+            PROGRESS.phase_failed(
+                reason, {"summary_lines": ["环境检查未通过"], "docs": []})
+            PROGRESS.task_finished(False, reason)
+            _write_task_events(workspace, item, reason)
+            return {"ok": False, "reason": reason}
+        PROGRESS.phase_done({
+            "workspace": str(workspace), "item": item,
+            "summary_lines": environment["summary_lines"],
+            "docs": environment["docs"],
+        })
         if not (folder / "item.json").exists():
             new_item(workspace, item, title)
         PROGRESS.set_events_path(folder / "task-events.json")
         _emit_plan(folder)
         plan = _load_plan(folder)
-        PROGRESS.phase_done({
-            "workspace": str(workspace), "item": item,
-            "mode": "reuse_existing" if exists else "create_new",
-            "summary_lines": _preflight_summary_lines(project, workspace, folder),
-        })
+        planned_step_ids = {
+            str(change["id"]) for change in _plan_model_changes(plan)
+            if change.get("id")
+        }
 
         PROGRESS.phase_started("refresh", {})
         refresh_result = refresh(workspace)
@@ -3993,6 +5174,15 @@ def run_task(
             for index, change in enumerate(changes or []):
                 step_id = _resolve_plan_step_id(plan, change, index)
                 step_ids.append(step_id)
+                if step_id not in planned_step_ids:
+                    amended = dict(change)
+                    amended.update({
+                        "id": step_id,
+                        "name": change.get("target") or change.get("name") or step_id,
+                        "phase": "model",
+                        "amended": True,
+                    })
+                    PROGRESS.step_planned(amended)
                 PROGRESS.step_started(step_id, {
                     "action": change.get("action"),
                     "target": change.get("target"),
@@ -4003,9 +5193,23 @@ def run_task(
                 PROGRESS.task_finished(False, "mcp_changes_missing")
                 _write_task_events(workspace, item, "mcp_changes_missing")
                 return {"ok": False, "reason": "mcp_changes_missing", "rounds": round_num}
-            PROGRESS.phase_done({"round": round_num, "changes": changes})
-            for step_id in step_ids:
+            action_counts = {
+                action: sum(1 for change in changes if change.get("action") == action)
+                for action in ("add", "modify", "remove")
+            }
+            for index, step_id in enumerate(step_ids, 1):
                 PROGRESS.step_done(step_id, {"round": round_num})
+                PROGRESS.phase_progress(
+                    index, len(step_ids), f"{index}/{len(step_ids)} 步完成",
+                    {"summary_lines": [f"{index}/{len(step_ids)} 步完成"]})
+            PROGRESS.phase_done({
+                "round": round_num, "changes": changes,
+                "summary_lines": [
+                    "新增 {} · 修改 {} · 删除 {} · 模型步骤完成".format(
+                        action_counts["add"], action_counts["modify"],
+                        action_counts["remove"]),
+                ],
+            })
 
             PROGRESS.phase_started("check", {"round": round_num, "scope": scope})
             round_actual = (round_inputs or {}).get(round_num, actual)
@@ -4077,25 +5281,72 @@ def _emit_plan(folder):
     plan = _load_plan(folder)
     if not plan:
         return
-    PROGRESS.goal_planned(plan)
-    for work_item in plan.get("work_items") or []:
+    spec = read_json(Path(folder) / "spec.json")
+    plan_status = spec.get("status", "draft") if isinstance(spec, dict) else "draft"
+    decisions = plan.get("decisions") or {}
+    pending = decisions.get("pending") if isinstance(decisions, dict) else []
+    pending_count = len(pending) if isinstance(pending, list) else 0
+    changes_count = len(_plan_model_changes(plan))
+    awaiting = (plan_status == "draft") or pending_count > 0
+    if pending_count > 0:
+        summary_lines = [f"待确认口径 {pending_count} 项 · 变更 {changes_count} 项"]
+    elif plan_status == "draft":
+        summary_lines = [f"方案待确认 · {changes_count} 项变更"]
+    else:
+        summary_lines = [f"方案已确认 · {changes_count} 项变更"]
+    PROGRESS._emit({
+        "event": "phase_planned",
+        "phase": "plan",
+        "detail": {
+            "awaiting_confirmation": awaiting,
+            "pending_decisions_count": pending_count,
+            "summary_lines": summary_lines,
+        },
+        "time": now(),
+    })
+    event_plan = copy.deepcopy(plan)
+    for work_item in event_plan.get("work_items") or []:
+        original_phase = normalize_phase(work_item.get("phase") or "model")
+        event_phase = "plan" if original_phase == "model" else original_phase
+        work_item["phase"] = event_phase
+        if event_phase != original_phase:
+            work_item["execution_phase"] = original_phase
+        for category in work_item.get("categories") or []:
+            category_phase = normalize_phase(category.get("phase") or original_phase)
+            category["phase"] = (
+                "plan" if category_phase == "model" else category_phase)
+            if category["phase"] != category_phase:
+                category["execution_phase"] = category_phase
+            for step in category.get("steps") or []:
+                step_phase = normalize_phase(step.get("phase") or category_phase)
+                step["phase"] = "plan" if step_phase == "model" else step_phase
+                if step["phase"] != step_phase:
+                    step["execution_phase"] = step_phase
+        for step in work_item.get("steps") or []:
+            step_phase = normalize_phase(step.get("phase") or original_phase)
+            step["phase"] = "plan" if step_phase == "model" else step_phase
+            if step["phase"] != step_phase:
+                step["execution_phase"] = step_phase
+    PROGRESS.goal_planned(event_plan)
+    for work_item in event_plan.get("work_items") or []:
         work_item = dict(work_item)
-        work_item["phase"] = normalize_phase(work_item.get("phase") or "model")
         PROGRESS.work_item_planned(work_item)
         work_item_id = work_item.get("id")
         for category in work_item.get("categories") or []:
             payload = dict(category)
             payload["work_item_id"] = work_item_id
-            payload["phase"] = work_item["phase"]
+            payload["phase"] = category.get("phase") or work_item["phase"]
             PROGRESS.category_planned(payload)
             for step in category.get("steps") or []:
                 item = dict(step)
                 item["work_item_id"] = work_item_id
                 item["category_id"] = category.get("id")
+                item["phase"] = category.get("phase") or work_item["phase"]
                 PROGRESS.step_planned(item)
         for step in work_item.get("steps") or []:
             item = dict(step)
             item["work_item_id"] = work_item_id
+            item["phase"] = step.get("phase") or work_item["phase"]
             PROGRESS.step_planned(item)
 
 
@@ -4212,11 +5463,19 @@ def main():
         help="Workspace directory (default: <project parent>/PBI AI Workbench).",
     )
     command.add_argument("--pbip")
+    command.add_argument(
+        "--progress", choices=("auto", "on", "off"), default="off",
+        help="Progress display: auto, on (floating window), off (default: off).",
+    )
 
     for name in ("refresh", "new", "context", "reconcile", "validate", "diff-inventory"):
         command = commands.add_parser(name)
         command.add_argument("workspace", type=path)
-        progress_default = "off" if name in {"new", "context", "validate"} else "auto"
+        progress_default = (
+            "off"
+            if name in {"new", "context", "validate", "refresh", "diff-inventory"}
+            else "auto"
+        )
         command.add_argument(
             "--progress", choices=("auto", "on", "off"), default=progress_default,
             help=f"Progress display: auto, on (floating window), off (default: {progress_default}).",
@@ -4225,6 +5484,14 @@ def main():
             command.add_argument(
                 "--status", action="store_true",
                 help="Read-only check for changed materials, Git status, and Desktop state.",
+            )
+            command.add_argument(
+                "--save-baseline", action="store_true",
+                help="Save inventory.baseline.json if not present yet (refuses to overwrite existing baseline).",
+            )
+            command.add_argument(
+                "--update-baseline", action="store_true",
+                help="Explicitly update inventory.baseline.json after final acceptance.",
             )
         if name in ("refresh", "diff-inventory"):
             command.add_argument(
@@ -4235,8 +5502,12 @@ def main():
             command.add_argument("title")
             command.add_argument("--task-mode", choices=task_runtime.TASK_MODES, default="real",
                                  help="Execution policy: real, simulation or tool repair.")
+            command.add_argument("--complexity", choices=("light", "targeted", "complex"), default=None,
+                                 help="Task complexity route; 'complex' launches the visible capsule automatically.")
             command.add_argument("--start-capsule", action="store_true",
                                  help="Create task and require visible capsule acknowledgement before returning.")
+            command.add_argument("--no-capsule", action="store_true",
+                                 help="Suppress automatic capsule launch even when --complexity complex is set.")
         if name == "diff-inventory":
             command.add_argument(
                 "--baseline", type=path, default=None,
@@ -4280,6 +5551,9 @@ def main():
     apply_plan_cmd.add_argument("item")
     apply_plan_cmd.add_argument("--start-capsule", action="store_true")
     apply_plan_cmd.add_argument(
+        "--no-capsule", action="store_true",
+        help="Do not automatically launch the visible capsule for this plan.")
+    apply_plan_cmd.add_argument(
         "--force", action="store_true",
         help="Archive an unfinished stale capsule session before starting a new one.")
     apply_plan_cmd.add_argument(
@@ -4293,6 +5567,9 @@ def main():
     apply_plan_cmd.add_argument(
         "--bpa-rules", type=path,
         help="Optional Tabular Editor BPA rules file.")
+    apply_plan_cmd.add_argument(
+        "--confirm", action="store_true",
+        help="Confirm the current draft plan and execute its model changes.")
 
     probe_values_cmd = commands.add_parser(
         "probe-values", help="Inspect distinct counts and sample values for model columns.")
@@ -4307,7 +5584,11 @@ def main():
     run_dax_cmd = commands.add_parser(
         "run-dax", help="Execute a DAX query with the DAX Studio CLI.")
     run_dax_cmd.add_argument("workspace", type=path)
-    run_dax_cmd.add_argument("query", help="DAX query text.")
+    run_dax_cmd.add_argument("query", nargs="?", default=None, help="Inline DAX query text.")
+    run_dax_cmd.add_argument("--query-file", type=path, default=None, help="Path to a .dax query file.")
+    run_dax_cmd.add_argument("--out-csv", type=path, default=None, help="Export query rows directly to a UTF-8-SIG CSV file.")
+    run_dax_cmd.add_argument("--item", default=None, help="Record this query as a self-check under work-items/<item>/checks and report progress to its capsule.")
+    run_dax_cmd.add_argument("--check-name", default=None, help="Descriptive label for the recorded self-check when --item is supplied.")
     run_dax_cmd.add_argument("--server")
     run_dax_cmd.add_argument("--timeout", type=int, default=60)
     run_dax_cmd.add_argument(
@@ -4320,6 +5601,8 @@ def main():
     task_cmd.add_argument("--item", required=True)
     task_cmd.add_argument("--title")
     task_cmd.add_argument("--task-mode", choices=task_runtime.TASK_MODES)
+    task_cmd.add_argument("--complexity", choices=COMPLEXITY_LEVELS, default=None,
+                          help="Task complexity route: light, targeted, or complex (default).")
     task_cmd.add_argument("--reason")
     task_cmd.add_argument("--headless", action="store_true",
                           help="Explicit event-only session. Does not launch or claim a visible capsule.")
@@ -4329,8 +5612,8 @@ def main():
         "capsule", help="Control or replay the floating progress capsule.")
     capsule_cmd.add_argument(
         "phase", nargs="?",
-        help="Phase to expand/collapse: init, spec, refresh, model, report, check, visual. "
-             "Legacy mcp is an alias for model; custom phase IDs remain accepted.")
+        help="Phase to expand/collapse: env, spec, refresh, plan, model, report, check, visual. "
+             "Legacy init/mcp/bpa aliases and custom phase IDs remain accepted.")
     capsule_cmd.add_argument("--workspace", type=path)
     capsule_cmd.add_argument("--item")
     capsule_cmd.add_argument("--task", dest="command_filter",
@@ -4349,15 +5632,32 @@ def main():
         "--step", action="append",
         help="Update a planned step in a live task capsule; may be repeated to batch steps.",
     )
-    capsule_cmd.add_argument("--status", choices=("done", "failed", "manual"))
     capsule_cmd.add_argument(
-        "--phase-status", choices=("done", "failed", "manual"),
+        "--next-step", default=None,
+        help="With --step <ID> --status done, immediately mark this next step as started in the same call.",
+    )
+    capsule_cmd.add_argument("--status", choices=("started", "done", "failed", "manual"))
+    capsule_cmd.add_argument(
+        "--phase-status", choices=("started", "done", "failed", "manual"),
         help="Record the status for the positional phase.")
-    capsule_cmd.add_argument("--reason", help="Reason for a failed or manual status.")
+    capsule_cmd.add_argument("--phase-title", help="Custom display title for an added custom phase.")
+    capsule_cmd.add_argument("--after", help="Insert a custom phase after this anchor phase (e.g. env, plan, model, check).")
+    capsule_cmd.add_argument("--reason", help="Reason for a status update (required for failed/manual; summary for started/done).")
+    capsule_cmd.add_argument("--checklist", help="JSON array replacing the collapsed capsule checklist.")
+    capsule_cmd.add_argument("--checklist-file", type=path,
+                             help="Path to a JSON file containing the collapsed capsule checklist.")
+    capsule_cmd.add_argument("--focus", help="Short current focus phrase shown in the capsule.")
     capsule_cmd.add_argument("--finish", action="store_true",
                              help="Mark the live task capsule complete.")
     capsule_cmd.add_argument("--force", action="store_true",
                              help="Archive a stale live session before starting a new one.")
+
+    hub_cmd = commands.add_parser(
+        "hub", help="Run the persistent Qt Hub in standby mode for daemon/IDE runners.")
+    hub_cmd.add_argument(
+        "--wait-ready", type=float, default=12.0,
+        help="Seconds to wait for the standby Qt hub IPC listener.",
+    )
 
     args = parser.parse_args()
     if getattr(args, "engine", "v1") == "v2":
@@ -4368,6 +5668,12 @@ def main():
         except (OSError, ValueError) as exc:
             print("Error: v2 engine config: %s" % exc, file=sys.stderr)
             return 3
+    if args.command == "hub":
+        result = _hub_command(args)
+        if not result.get("ok"):
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 1
+        return int(result.get("exit_code", 0))
     if args.command == "capsule":
         try:
             result = _capsule_command(args)
@@ -4380,8 +5686,16 @@ def main():
             args.command in {"refresh", "diff-inventory"}
             and getattr(args, "item", None) is not None
         )
-        mode = "off" if reporting_to_capsule else resolve_progress_mode(
-            getattr(args, "progress", "auto"))
+        readonly_status_check = (
+            args.command == "refresh"
+            and bool(getattr(args, "status", False))
+            and getattr(args, "progress", "off") != "on"
+        )
+        mode = (
+            "off"
+            if (reporting_to_capsule or readonly_status_check)
+            else resolve_progress_mode(getattr(args, "progress", "auto"))
+        )
         if mode == "window":
             reason = progress_window_unavailable_reason()
             if reason is not None:
@@ -4430,7 +5744,12 @@ def main():
             }[result["summary"]["status"]]
         if args.command == "validate":
             return 0 if result["ok"] else 1
-        if args.command in {"apply-plan", "task"} or (args.command == "new" and getattr(args, "start_capsule", False)):
+        if args.command in {"apply-plan", "task"} or (
+                args.command == "new" and (
+                    getattr(args, "start_capsule", False)
+                    or (getattr(args, "complexity", None) == "complex"
+                        and not getattr(args, "no_capsule", False)
+                        and os.environ.get("PBI_WORKBENCH_NO_UI") != "1"))):
             return 0 if result.get("ok") else 1
         if args.command == "diff-inventory":
             return 0 if result["no_new_breaks"] else 1

@@ -86,7 +86,11 @@ def test_qt_launch_and_replay_use_gui_runtime_without_console(monkeypatch, tmp_p
     monkeypatch.setattr(pbi.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
     monkeypatch.setattr(pbi, "_capsule_qt_runtime", lambda: tmp_path / "pythonw.exe")
     monkeypatch.setattr(pbi, "_capsule_spool_path", lambda cid: tmp_path / "events.jsonl")
-    monkeypatch.setattr(pbi, "_wait_capsule_ready", lambda *a, **kw: {"ok": True, "visible": True})
+    ready_calls = []
+    monkeypatch.setattr(
+        pbi, "_wait_capsule_ready",
+        lambda *a, **kw: ready_calls.append((a, kw)) or {"ok": True, "visible": True},
+    )
     calls = []
     monkeypatch.setattr(pbi.subprocess, "Popen", lambda argv, **kw: calls.append((argv, kw)))
     helper = REPO_ROOT / "pbi_capsule_qt.py"
@@ -99,6 +103,31 @@ def test_qt_launch_and_replay_use_gui_runtime_without_console(monkeypatch, tmp_p
         assert argv[1] == str(helper)
         assert kwargs["creationflags"] & 0x08000000
     assert len(calls) == 2
+    replay_argv = calls[1][0]
+    assert replay_argv[replay_argv.index("--replay") + 1] == str(tmp_path / "history.json")
+    assert "--ready-file" in replay_argv
+    assert "--ready-token" in replay_argv
+    assert len(ready_calls) == 2
+    assert ready_calls[1][0][2:] == (None, "")
+
+
+def test_qt_replay_requires_ready_ack(monkeypatch, tmp_path):
+    import pbi_workbench as pbi
+
+    monkeypatch.delenv("PBI_WORKBENCH_NO_UI", raising=False)
+    monkeypatch.setattr(pbi.sys, "platform", "win32")
+    monkeypatch.setattr(pbi, "_capsule_qt_runtime", lambda: tmp_path / "pythonw.exe")
+    helper = REPO_ROOT / "pbi_capsule_qt.py"
+    monkeypatch.setattr(pbi, "_capsule_renderer", lambda: (helper, "spool-qt"))
+    monkeypatch.setattr(pbi, "_capsule_log", lambda _: subprocess.DEVNULL)
+    monkeypatch.setattr(pbi.subprocess, "Popen", lambda *a, **kw: object())
+
+    def no_ack(*args, **kwargs):
+        raise ValueError("Capsule UI did not acknowledge this task.")
+
+    monkeypatch.setattr(pbi, "_wait_capsule_ready", no_ack)
+    with pytest.raises(ValueError, match="did not acknowledge"):
+        pbi.launch_capsule_replay(tmp_path / "history.json")
 
 
 def test_resolve_progress_mode_allows_windows(monkeypatch):

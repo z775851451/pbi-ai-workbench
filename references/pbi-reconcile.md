@@ -6,7 +6,9 @@ description: Power BI 数据核对与对账专精技能。当指标数值对不�
 
 # Power BI 数据对账流程 (DAX Studio dscmd + Workbench reconcile)
 
-本技能用于配合 `pbi_workbench.py reconcile` 完成**模型层（DAX）**与**报表层（Visual Export）**的确定性数据核对，严禁 AI 用肉眼估算或自行编写临时脚本替代对账。
+本技能用于配合 `pbi_workbench.py` 完成**模型层（DAX）**与**报表层（Visual Export）**的确定性数据核对，覆盖两类核验场景，严禁 AI 用肉眼估算或未留证即宣布校验通过：
+- **方向 1（有基准文件）**：存在历史报表导出、Excel 标准答案或源系统导出 CSV 时，走 `run-dax --query-file ... --out-csv` + `reconcile` 完整比对；
+- **方向 2（无基准文件，源表自洽核验）**：全新指标无外部答案表时，核对新增 DAX/视觉计算口径 vs 事实表独立直接聚合（底数守恒、占比=100%、切片器分母边界、旧指标零回归），执行 `run-dax --item <ITEM_ID> --check-name "..."` 自动记录到 `checks/self-checks.json` 并点亮胶囊 `check` 阶段，完成后执行 `capsule check --phase-status done --reason "..."` 结案（若经批准使用外部查询同样须用两步打点 `check` 留证）。
 
 默认模型查询链路是 **DAX Studio CLI (`dscmd`)，通过 Workbench 的 `run-dax` 调用**；TE2 用于用户选定时的模型写入，Workbench `reconcile` 负责 CSV 确定性比较。Power BI Authoring MCP 不是默认查询路径，只有用户明确选择或同意切换后才可使用。
 
@@ -15,23 +17,16 @@ description: Power BI 数据核对与对账专精技能。当指标数值对不�
 ## 1. 准备 `actual.csv` 的两条路径
 
 ### 路径 A：模型层对账（推荐，Stage 2 必做）
-默认通过 Workbench `run-dax` 调用本机 **DAX Studio CLI (`dscmd`)**。为目标 Desktop 会话传入明确的 `localhost:<端口>`；确认目标模型和导出结果后，将返回 JSON 的 `rows` 数组序列化为 `work-items/<ITEM_ID>/checks/actual.csv`。`run-dax` 本身返回 JSON，不会直接生成该 CSV。PowerShell 示例：
+默认通过 Workbench `run-dax` 调用本机 **DAX Studio CLI (`dscmd`)**。为目标 Desktop 会话传入明确的 `localhost:<端口>`，并直接用 `--query-file` 与 `--out-csv` 一步生成 `work-items/<ITEM_ID>/checks/actual.csv`（内部以 `UTF-8-SIG` 写出；若查询返回 0 行会直接报错拒写空文件）：
 
 ```powershell
-$Python = ".\.venv\Scripts\python.exe"
-$DaxQuery = @'
-EVALUATE
-SUMMARIZECOLUMNS(
-    'DimDate'[Month],
-    'DimStore'[Region],
-    "GMV", [GMV]
-)
-'@
-$Result = & $Python -X utf8 pbi_workbench.py run-dax "<workspace>" $DaxQuery --server "localhost:<端口>" | ConvertFrom-Json
-if ($LASTEXITCODE -ne 0 -or -not $Result.ok) { throw "DAX Studio 查询失败，停止对账。" }
-if (-not $Result.rows) { throw "查询没有返回数据行；核对查询范围和结果后再继续。" }
-$Result.rows | Export-Csv -LiteralPath "<workspace>\work-items\<ITEM_ID>\checks\actual.csv" -NoTypeInformation -Encoding UTF8
+python -X utf8 pbi_workbench.py run-dax "<workspace>" `
+  --query-file "<workspace>\work-items\<ITEM_ID>\checks\query.dax" `
+  --out-csv "<workspace>\work-items\<ITEM_ID>\checks\actual.csv" `
+  --server "localhost:<端口>"
 ```
+
+若 `run-dax` 返回 `warnings`（例如检测到 `FORMAT(` 风险），须先核实并消除格式化后再进入对账；若只需命令行临时探测小表，仍可传内联 DAX 字符串而不传 `--out-csv`。
 
 1. **落盘路径与编码**：确认 CSV 表头、列名和行粒度与 `baseline.csv` 一致；Workbench 输出的查询结果是 JSON `rows`，不要把 JSON 文本直接改名为 `.csv`。
 2. **截断红线（严禁带病对账）**：核对查询范围、返回行数及任何行数上限/截断迹象；若结果不完整或疑似被截断，**严禁直接运行 `reconcile`**，必须按维度（如月份/区域）拆分 `TREATAS` 分片查询，合并去重并核对完整性后再保存为 `actual.csv`。
@@ -66,11 +61,11 @@ Power BI Desktop 视觉对象导出的 CSV 可能包含总计行，但不要默�
 
 ## 2. 执行对账命令
 
-~~~bash
-python pbi_workbench.py reconcile "<workspace>" <ITEM_ID> "<actual.csv>" "<baseline.csv>" \
-  --key <维度列1> --key <维度列2> \
-  --metric <指标列名1> --metric <指标列名2> \
-  --tolerance <绝对容差> --rel-tolerance <相对容差如0.001> \
+~~~powershell
+python -X utf8 pbi_workbench.py reconcile "<workspace>" <ITEM_ID> "<actual.csv>" "<baseline.csv>" `
+  --key <维度列1> --key <维度列2> `
+  --metric <指标列名1> --metric <指标列名2> `
+  --tolerance <绝对容差> --rel-tolerance <相对容差如0.001> `
   --scope "<核对范围说明>"
 ~~~
 

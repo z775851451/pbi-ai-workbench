@@ -52,6 +52,8 @@ def test_apply_plan_generates_contracts_and_updates_title(workspace, work_item):
     result = pbi.apply_plan(workspace, "REQ-001", model_engine="manual")
 
     assert result["ok"] is True
+    assert result["status"] == "draft"
+    assert result["waiting_for_confirmation"] is True
     spec = json.loads((work_item / "spec.json").read_text(encoding="utf-8"))
     decisions = json.loads((work_item / "decisions.json").read_text(encoding="utf-8"))
     metadata = json.loads((work_item / "item.json").read_text(encoding="utf-8"))
@@ -85,13 +87,143 @@ def test_apply_plan_rejects_invalid_plan_without_overwriting_contracts(workspace
     assert spec_path.read_text(encoding="utf-8") == original
 
 
+def test_emit_plan_routes_model_steps_to_plan_without_losing_dax_fields(
+        work_item, monkeypatch):
+    plan = _plan()
+    step = plan["work_items"][0]["categories"][0]["steps"][0]
+    step.update({
+        "kind": "measure",
+        "old_dax": "SUM(Sales[OldAmount])",
+    })
+    (work_item / "plan.json").write_text(
+        json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    events = []
+    previous = pbi.PROGRESS._events
+    pbi.PROGRESS.set_event_sink(events)
+    try:
+        pbi._emit_plan(work_item)
+    finally:
+        pbi.PROGRESS.set_event_sink(previous)
+
+    planned_step = next(
+        event["step"] for event in events if event["event"] == "step_planned")
+    assert planned_step["phase"] == "plan"
+    assert planned_step["execution_phase"] == "model"
+    assert planned_step["action"] == "add"
+    assert planned_step["kind"] == "measure"
+    assert planned_step["description"] == "Net sales amount"
+    assert planned_step["dax"] == "SUM(Sales[Amount])"
+    assert planned_step["old_dax"] == "SUM(Sales[OldAmount])"
+
+
+def test_environment_detail_reports_docs_and_only_fails_on_confirmed_conflict(
+        workspace, work_item, monkeypatch):
+    cfg = pbi.config(workspace)
+    materials = Path(cfg["materials"])
+    (materials / "业务口径.md").write_text("口径", encoding="utf-8")
+    monkeypatch.setattr(pbi, "_file_has_exclusive_open_handle", lambda _path: False)
+
+    detail = pbi._environment_detail(
+        cfg["project"], cfg["materials"], cfg["pbip"], work_item)
+
+    assert "已连接 Mini.pbip" in detail["summary_lines"]
+    assert "真实执行模式" in detail["summary_lines"]
+    assert detail["docs"] == ["业务口径.md"]
+
+    monkeypatch.setattr(
+        pbi, "_file_has_exclusive_open_handle",
+        lambda file_path: Path(file_path).suffix == ".pbip")
+    with pytest.raises(ValueError, match="Mini.pbip"):
+        pbi._environment_detail(
+            cfg["project"], cfg["materials"], cfg["pbip"], work_item)
+
+
+def test_run_task_reports_environment_failure_as_phase_failed(
+        workspace, work_item, monkeypatch):
+    cfg = pbi.config(workspace)
+
+    def fail_environment(*_args, **_kwargs):
+        raise ValueError("目标 PBIP 正被占用")
+
+    monkeypatch.setattr(pbi, "_environment_detail", fail_environment)
+    result = pbi.run_task(
+        Path(cfg["project"]), Path(cfg["materials"]), workspace,
+        "REQ-001", "环境测试", Path("actual.csv"), Path("baseline.csv"),
+        ["Month"], ["Sales"], "0", "Q1",
+    )
+
+    assert result == {"ok": False, "reason": "目标 PBIP 正被占用"}
+    events = json.loads((work_item / "task-events.json").read_text(
+        encoding="utf-8"))["events"]
+    failure = next(
+        event for event in events if event["event"] == "phase_failed")
+    assert failure["phase"] == "env"
+    assert failure["reason"] == "目标 PBIP 正被占用"
+
+
+def test_run_task_emits_amended_model_step_and_progress(workspace, work_item, monkeypatch):
+    cfg = pbi.config(workspace)
+    monkeypatch.setattr(pbi, "_environment_detail", lambda *_args, **_kwargs: {
+        "summary_lines": ["已连接 Mini.pbip", "真实执行模式"],
+        "docs": [],
+    })
+    monkeypatch.setattr(pbi, "refresh", lambda *_args, **_kwargs: {
+        "discovered": 0, "scanned": 0, "reused": 0,
+    })
+    monkeypatch.setattr(pbi, "_count_broken_references", lambda *_args: 0)
+    monkeypatch.setattr(pbi, "reconcile", lambda *_args, **_kwargs: {
+        "run": "run.json",
+        "summary": {
+            "status": "pass", "per_metric": {}, "counts": {},
+            "keys": [], "metrics": [],
+        },
+    })
+
+    result = pbi.run_task(
+        Path(cfg["project"]), Path(cfg["materials"]), workspace,
+        "REQ-001", "增补测试", Path("actual.csv"), Path("baseline.csv"),
+        ["Month"], ["Sales"], "0", "Q1",
+        mcp_changes={1: [{
+            "id": "AM-1", "action": "add", "kind": "relationship",
+            "target": "Sales[Region]", "description": "补充区域关系",
+        }]},
+    )
+
+    assert result["ok"] is True
+    events = json.loads((work_item / "task-events.json").read_text(
+        encoding="utf-8"))["events"]
+    amended = next(
+        event["step"] for event in events
+        if event["event"] == "step_planned"
+        and event["step"].get("id") == "AM-1")
+    assert amended["phase"] == "model"
+    assert amended["amended"] is True
+    assert any(event.get("message") == "1/1 步完成"
+               for event in events if event["event"] == "phase_progress")
+    model_done = next(
+        event for event in reversed(events)
+        if event["event"] == "phase_done" and event["phase"] == "model")
+    assert model_done["detail"]["summary_lines"] == [
+        "新增 1 · 修改 0 · 删除 0 · 模型步骤完成"]
+
+
 def test_apply_plan_force_requires_capsule_start(workspace, work_item):
     with pytest.raises(ValueError, match="requires --start-capsule"):
         pbi.apply_plan(workspace, "REQ-001", force=True)
 
 
+def _resolve_pending_decisions(work_item):
+    plan_path = work_item / "plan.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    decisions = plan.setdefault("decisions", {})
+    decisions.setdefault("confirmed", []).extend(decisions.pop("pending", []))
+    decisions["pending"] = []
+    plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+
+
 def test_apply_plan_auto_uses_te2_and_records_result_in_capsule(
         workspace, work_item, monkeypatch):
+    _resolve_pending_decisions(work_item)
     spool = workspace / "capsule-spool.jsonl"
     spool.write_text("", encoding="utf-8")
     (work_item / "capsule-live.jsonl").write_text(
@@ -109,11 +241,13 @@ def test_apply_plan_auto_uses_te2_and_records_result_in_capsule(
     def apply_with_te2(cfg, work_dir, changes, live, bpa_rules):
         latest = json.loads((work_item / "capsule-live.jsonl").read_text(
             encoding="utf-8").splitlines()[-1])
-        assert (latest["event"], latest["phase"]) == ("phase_started", "model")
+        assert (latest["event"], latest["phase"], latest["step_id"]) == (
+            "step_started", "model", "M001")
         calls.append((cfg, work_dir, changes, live, bpa_rules))
         return {
             "ok": True, "engine": "te2", "applied_count": 1,
-            "bpa_violations": 0, "items": [{"status": "success"}],
+            "bpa_violations": 0,
+            "items": [{"id": "M001", "status": "success"}],
         }
 
     monkeypatch.setattr(pbi.pbi_local_tools, "apply_plan_with_te2", apply_with_te2)
@@ -121,7 +255,7 @@ def test_apply_plan_auto_uses_te2_and_records_result_in_capsule(
     rules_path.write_text("{}", encoding="utf-8")
     result = pbi.apply_plan(
         workspace, "REQ-001", model_engine="auto", live=True,
-        bpa_rules=rules_path,
+        bpa_rules=rules_path, confirm=True,
     )
 
     assert result["ok"] is True
@@ -135,8 +269,16 @@ def test_apply_plan_auto_uses_te2_and_records_result_in_capsule(
                   encoding="utf-8").splitlines()]
     assert events[-1]["event"] == "phase_done"
     assert events[-1]["detail"]["model_result"]["engine"] == "te2"
+    assert events[-1]["detail"]["bpa_violations"] == 0
+    assert events[-1]["detail"]["summary_lines"] == [
+        "新增 1 · 修改 0 · 删除 0 · TMDL 校验通过"]
+    assert [(event["event"], event.get("step_id")) for event in events
+            if event["event"] in {"step_started", "step_done"}] == [
+                ("step_started", "M001"), ("step_done", "M001")]
     assert [event["phase"] for event in events[-2:]] == ["model", "model"]
     assert "elapsed_seconds" in events[-1]
+    assert json.loads((work_item / "spec.json").read_text(
+        encoding="utf-8"))["status"] == "in_progress"
 
 
 def test_apply_plan_manual_does_not_invoke_te2(workspace, work_item, monkeypatch):
@@ -149,6 +291,37 @@ def test_apply_plan_manual_does_not_invoke_te2(workspace, work_item, monkeypatch
 
     assert result["ok"] is True
     assert result["model_engine"] == "manual"
+    assert result["waiting_for_confirmation"] is True
+
+
+def test_apply_plan_confirmation_closes_plan_and_starts_model(workspace, work_item):
+    _resolve_pending_decisions(work_item)
+    spool = workspace / "capsule-spool.jsonl"
+    spool.write_text("", encoding="utf-8")
+    (work_item / "capsule-live.jsonl").write_text(
+        json.dumps({"event": "task_started", "item": "REQ-001"}) + "\n",
+        encoding="utf-8")
+    (work_item / "capsule-session.json").write_text(
+        json.dumps({"spool": str(spool)}), encoding="utf-8")
+    folder = work_item
+    result = pbi.apply_plan(
+        workspace, "REQ-001", model_engine="manual", confirm=True)
+
+    assert result["ok"] is True
+    assert result["waiting_for_model_execution"] is True
+    assert json.loads((folder / "spec.json").read_text(
+        encoding="utf-8"))["status"] == "in_progress"
+    events = [json.loads(line) for line in
+              (folder / "capsule-live.jsonl").read_text(
+                  encoding="utf-8").splitlines()]
+    phase_events = [
+        (event["event"], event.get("phase")) for event in events
+        if event["event"] in {"phase_done", "phase_started"}
+    ]
+    assert ("phase_done", "plan") in phase_events
+    assert ("phase_started", "model") in phase_events
+    assert phase_events.index(("phase_done", "plan")) < phase_events.index(
+        ("phase_started", "model"))
 
 
 def test_local_tool_subcommands_route_to_helpers(workspace, monkeypatch):
@@ -199,6 +372,7 @@ def test_apply_plan_and_local_tool_cli_options_are_registered():
     assert "--model-engine" in apply_help.stdout
     assert "--live" in apply_help.stdout
     assert "--bpa-rules" in apply_help.stdout
+    assert "--confirm" in apply_help.stdout
 
 
 def _live_session(workspace, item="REQ-001"):
@@ -364,3 +538,46 @@ def test_refresh_and_diff_auto_report_to_capsule(workspace, monkeypatch, command
         "phase_started", "phase_done" if command == "refresh" else "phase_failed"]
     assert events[-1]["phase"] == (
         "refresh" if command == "refresh" else "check")
+
+
+def test_apply_plan_delivered_manual_preserves_delivered_status(workspace, work_item):
+    plan_path = work_item / "plan.json"
+    plan = json.loads(plan_path.read_text(encoding="utf-8"))
+    plan["status"] = "delivered"
+    plan["visual_verified"] = True
+    plan_path.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    result = pbi.apply_plan(workspace, "REQ-001", model_engine="manual")
+    assert result["ok"] is True
+    assert result["status"] == "delivered"
+    assert "waiting_for_confirmation" not in result
+    spec = json.loads((work_item / "spec.json").read_text(encoding="utf-8"))
+    assert spec["status"] == "delivered"
+    assert spec["visual_verified"] is True
+
+
+def test_run_dscmd_query_auto_resolves_desktop_database_for_localhost_port(tmp_path, monkeypatch):
+    local_app = tmp_path / "localapp"
+    as_data = local_app / "Microsoft" / "Power BI Desktop" / "AnalysisServicesWorkspaces" / "AnalysisServicesWorkspace_test" / "Data"
+    as_data.mkdir(parents=True)
+    # Power BI Desktop writes msmdsrv.port.txt as UTF-16LE
+    (as_data / "msmdsrv.port.txt").write_bytes("57142".encode("utf-16-le"))
+    (as_data / "652411de-4a6b-4594-a3eb-6d9ba5f2b48e.23.db.xml").write_text("<Database/>", encoding="utf-8")
+    dscmd = tmp_path / "dscmd.exe"
+    dscmd.write_text("", encoding="utf-8")
+    monkeypatch.setenv("LOCALAPPDATA", str(local_app))
+    monkeypatch.setenv("PBI_DSCMD_PATH", str(dscmd))
+
+    seen = []
+
+    def fake_run(cmd, **_kwargs):
+        seen.append(cmd)
+        out_idx = cmd.index("csv") + 1
+        Path(cmd[out_idx]).write_text('[{"x": 1}]', encoding="utf-8")
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(pbi.pbi_local_tools.subprocess, "run", fake_run)
+    res = pbi.pbi_local_tools.run_dscmd_query({}, 'EVALUATE ROW("x", 1)', server="localhost:57142")
+    assert res["ok"] is True and res["rows"] == [{"x": 1}]
+    assert "-d" in seen[0]
+    assert seen[0][seen[0].index("-d") + 1] == "652411de-4a6b-4594-a3eb-6d9ba5f2b48e"

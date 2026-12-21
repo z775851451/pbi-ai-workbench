@@ -1,0 +1,84 @@
+{
+  "events": [
+    {
+      "event": "task_started",
+      "item": "REQ-DEMO-02",
+      "title": "华南区库存周转率口径调整（方案待确认）",
+      "task_mode": "real",
+      "time": "2026-12-18T17:19:56.256783+08:00"
+    },
+    {
+      "event": "phase_done",
+      "phase": "env",
+      "elapsed_seconds": 1.1,
+      "detail": {
+        "docs": [
+          "库存字典_v2.xlsx",
+          "华南口径.md"
+        ]
+      },
+      "time": "2026-12-18T17:19:56.256783+08:00"
+    },
+    {
+      "event": "phase_done",
+      "phase": "refresh",
+      "elapsed_seconds": 1.6,
+      "detail": {
+        "summary_lines": [
+          "扫描素材 6 份 · 断链 0 处"
+        ]
+      },
+      "time": "2026-12-18T17:20:56.256783+08:00"
+    },
+    {
+      "event": "phase_planned",
+      "phase": "plan",
+      "detail": {
+        "awaiting_confirmation": true,
+        "pending_decisions_count": 1,
+        "summary_lines": [
+          "待确认口径 1 项 · 变更 1 项"
+        ]
+      },
+      "time": "2026-12-18T17:20:56.256783+08:00"
+    },
+    {
+      "event": "goal_planned",
+      "time": "2026-12-18T17:20:56.256783+08:00",
+      "goal": {
+        "work_items": [
+          {
+            "id": "WI-PLAN",
+            "phase": "plan",
+            "categories": [
+              {
+                "id": "cat_inv",
+                "name": "库存周转指标",
+                "phase": "plan",
+                "execution_phase": "model",
+                "steps": [
+                  {
+                    "id": "inv_1",
+                    "action": "modify",
+                    "kind": "measure",
+                    "target": "库存周转率",
+                    "phase": "plan",
+                    "execution_phase": "model",
+                    "description": "按华南区剔除在途仓口径重算，等待确认",
+                    "old_dax": "库存周转率 = DIVIDE([销售成本], [期末库存])",
+                    "dax": "库存周转率 = DIVIDE([销售成本], [华南区期末库存均值])"
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "event": "focus_updated",
+      "focus": "待确认在途仓剔除口径",
+      "time": "2026-12-18T17:21:56.256783+08:00"
+    }
+  ]
+}

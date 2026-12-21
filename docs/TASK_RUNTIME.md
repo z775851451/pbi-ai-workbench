@@ -1,6 +1,6 @@
 # 任务运行、回执与停止门禁
 
-适用对象：Workbench 调用者和维护者。执行规则唯一来源是 [仓库工作流](../Skills/pbi-dev-workflow/SKILL.md)，本文只说明已实现的程序接口与边界。
+适用对象：Workbench 调用者和维护者。执行规则唯一来源是 [仓库工作流](../SKILL.md)，本文只说明已实现的程序接口与边界。
 
 ## 任务入口与状态
 
@@ -29,6 +29,22 @@ python -X utf8 pbi_workbench.py task stop --workspace "<workspace>" --item REQ-9
 `finish-simulation` 保留此前真实完成事件，只把未完成步骤/阶段标为模拟，结束事件包含 simulation=true。不改业务 plan/spec 的视觉验收结论，不执行剩余施工。Qt 显示“模拟完成，非真实验收”，模拟任务不能通过签收按钮变成真实验收。
 
 `task finish` 结束真实或修复任务，但不是验证器。`task status` 和收尾生成 delivery.json，区分记账为实际完成、仅模拟、未完成和视觉未验证。摘要不能替代模型、数据或渲染证据。
+
+## 阶段与方案确认
+
+主阶段顺序为 `env → refresh → plan → model → check`；`visual` 仅在计划或事件实际包含视觉核验时显示。历史 `init` 映射为 `env`，`mcp` / `bpa` 映射为 `model`。BPA 是模型修改后的质检结果，写在 `model` 的 `phase_done.detail`，不单独占用主阶段。
+
+```powershell
+python -X utf8 pbi_workbench.py apply-plan "<workspace>" REQ-990
+```
+
+不带 `--confirm` 时只校验并保存草案（`spec.json.status=draft`），同时把完整计划快照追加到当前任务的 spool；修订计划时仍使用同一 item 和 spool，界面按最新快照更新步骤。用户在 Agent 对话中确认后再执行：
+
+```powershell
+python -X utf8 pbi_workbench.py apply-plan "<workspace>" REQ-990 --confirm
+```
+
+确认执行会复查执行门禁和目标 PBIP/TMDL 文件占用，再将 spec 标为 `in_progress`，依次发送 `plan` 完成、`model` 开始及步骤状态事件。Windows 上只把可确认的文件共享/锁冲突作为环境失败；仅检测到 Power BI Desktop 进程不会被误判为目标文件冲突。环境通过事件在 `detail.docs` 中附带本次材料文件名。模型阶段摘要包含新增/修改/删除数量与 TMDL 校验结果，BPA 违规数写入 `detail.bpa_violations`。执行中发现遗漏步骤时，以 `phase=model`、`step.amended=true` 追加临时计划；交付清单也会将其计入未完成步骤。
 
 ## 已实现防护与局限
 

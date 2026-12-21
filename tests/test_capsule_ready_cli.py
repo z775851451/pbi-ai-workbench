@@ -38,3 +38,34 @@ def test_sync_plan_keeps_existing_events(workspace):
     events=[json.loads(x) for x in (folder/'capsule-live.jsonl').read_text(encoding='utf-8').splitlines()]
     assert result['ok'] and events[0]==first
     assert any(x['event']=='step_planned' for x in events)
+
+
+def test_hub_command_respects_no_ui_and_forwards_standby_ready(monkeypatch):
+    monkeypatch.setenv("PBI_WORKBENCH_NO_UI", "1")
+    res = pbi._hub_command(SimpleNamespace(wait_ready=1.0))
+    assert res == {"ok": False, "reason": "ui_disabled"}
+
+    monkeypatch.delenv("PBI_WORKBENCH_NO_UI", raising=False)
+    monkeypatch.setattr(pbi, "_capsule_renderer", lambda: (pbi.Path("pbi_capsule_qt.py"), "spool-qt"))
+
+    class FakeProc:
+        pid = 43210
+
+        def poll(self):
+            return None
+
+        def wait(self):
+            return 0
+
+    def fake_popen(argv, **_kwargs):
+        assert "--standby" in argv
+        ready_path = pbi.Path(argv[argv.index("--ready-file") + 1])
+        token = argv[argv.index("--ready-token") + 1]
+        ready_path.write_text(json.dumps({
+            "ok": True, "standby": True, "protocol": 2, "token": token,
+        }), encoding="utf-8")
+        return FakeProc()
+
+    monkeypatch.setattr(pbi.subprocess, "Popen", fake_popen)
+    res = pbi._hub_command(SimpleNamespace(wait_ready=1.0))
+    assert res == {"ok": True, "exit_code": 0}

@@ -1,0 +1,19 @@
+{
+  "gross_sales": ["gmv", "成交额", "成交金额", "含税销售额", "gross sales", "gross merchandise value"],
+  "net_sales": ["net sales", "净销售额", "实际销售额", "未税销售额", "nsv", "净营收"],
+  "sell_out": ["sell-out", "sell out", "sellout", "动销", "零售出库", "终端销售", "pos销售"],
+  "sell_in": ["sell-in", "sell in", "sellin", "进货", "出货", "发货额", "开票额"],
+  "yoy": ["yoy", "同比", "同比增长", "同比增长率", "去年同期"],
+  "mom": ["mom", "环比", "环比增长", "环比增长率", "上月对比"],
+  "ytd": ["ytd", "本年累计", "年累计", "year to date"],
+  "mtd": ["mtd", "本月累计", "月累计", "month to date"],
+  "refund_exclude": ["剔除退货", "不含退款", "退货", "refund", "return", "取消订单"],
+  "traffic_uv": ["uv", "访客数", "独立访客", "客流", "进店人数", "traffic"],
+  "conversion_rate": ["cr", "cvr", "转化率", "成交转化率", "conversion"],
+  "atv": ["atv", "upt", "客单价", "笔单价", "平均客单价", "basket size"],
+  "repurchase": ["复购", "复购率", "老客", "留存", "repurchase", "retention"],
+  "margin": ["gm", "gp", "毛利", "毛利率", "gross margin", "利润率"],
+  "inventory": ["inv", "soh", "库存", "期末库存", "可用库存", "售罄率", "sell-through"],
+  "channel": ["渠道", "ec", "电商", "线下", "专柜", "boutique", "o2o", "全渠道"],
+  "product_sku": ["sku", "单品", "货号", "条码", "产品线", "品类", "brand", "品牌"]
+}

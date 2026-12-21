@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 
 from core.fs import atomic_write, read_json
+from pbi_progress_model import normalize_phase
 
 TASK_MODES = ("real", "simulation", "repair")
 TERMINAL_STATES = {"stopped", "finished", "simulated"}
@@ -125,9 +126,14 @@ def delivery_manifest(folder, item):
     steps = {}
     phases = {}
     model_runs = []
+    amended_steps = {}
     for event in events:
         kind = event.get("event", "")
         detail = event.get("detail") or {}
+        if kind == "step_planned":
+            planned_step = event.get("step") or {}
+            if planned_step.get("amended") and planned_step.get("id"):
+                amended_steps[planned_step["id"]] = planned_step
         if kind in {"step_done", "step_failed", "step_manual", "step_started"}:
             steps[event.get("step_id")] = {
                 "id": event.get("step_id"), "status": kind.removeprefix("step_"),
@@ -135,7 +141,7 @@ def delivery_manifest(folder, item):
                 "note": detail.get("note") or event.get("reason", ""),
             }
         if kind in {"phase_done", "phase_manual", "phase_failed"}:
-            phases[event.get("phase")] = {
+            phases[normalize_phase(event.get("phase"))] = {
                 "status": kind.removeprefix("phase_"),
                 "simulation": bool(event.get("simulation") or detail.get("simulation")),
                 "reason": event.get("reason", ""),
@@ -158,6 +164,7 @@ def delivery_manifest(folder, item):
             groups = [*work_item.get("categories", []), {"steps": work_item.get("steps", [])}]
             for group in groups:
                 planned.update({s["id"]: s for s in group.get("steps", []) if s.get("id")})
+    planned.update(amended_steps)
     uncompleted = sorted(sid for sid in planned if steps.get(sid, {}).get("status") != "done")
     return {
         "version": 1, "item": item, "generated_at": timestamp(),

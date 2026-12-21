@@ -1,309 +1,342 @@
-# Power BI AI Workbench (v0.5)
+# Power BI AI Workbench
 
-本地化、契约驱动、可审计的 Power BI（PBIP / TMDL / PBIR）AI 辅助开发工作台。它提供材料检索、静态检查、计划建档、CSV 对账，并可调用 TE2 写入度量、调用 DAX Studio 查询模型。报表编辑与 Desktop 渲染仍由相应工具完成。
+面向 Power BI（PBIP / TMDL / PBIR）工程开发的**契约驱动本地工作台与桌面进度中枢**。  
+通过 **Skills 路由 + Python CLI + 本地 Workspace 契约 + Qt WebEngine 多任务胶囊**，把需求检索、方案审批、模型施工、DAX 对账、断链核验与产物交付串联为一条可追踪、可拦截、可复盘的闭环链路。
 
-工作流只维护 [仓库权威技能](Skills/pbi-dev-workflow/SKILL.md)。全局同名技能是薄加载入口，不再保存独立流程。任务模式、停止与回执协议见 [任务运行说明](docs/TASK_RUNTIME.md)。
+> **核心原则**：Plan 驱动执行与进度展示；CLI 自动完成索引、门禁、入账与产物扫描（零冗余 Agent Token）；模拟不写业务模型，未在 Desktop 人工核验不宣称视觉签收。
 
-## 1. 工具职责与边界
+---
 
-| 工具 | 职责 | 不负责 |
+## 1. 系统整体架构与端到端全链路
+
+### 1.1 整体链路图
+
+```mermaid
+flowchart TD
+    U["用户 / AI Agent"] --> R["复杂度路由 (SKILL.md)<br/>轻量 / 定点 / 复杂"]
+    R --> CLI["CLI 编排入口<br/>pbi_workbench.py"]
+
+    subgraph WS["独立 Workspace（与 PBIP / Git 隔离）"]
+        W1["workspace.json & sources/manifest.json"]
+        W2["index/materials/ & index/powerbi/inventory.json"]
+        W3["work-items/&lt;ITEM_ID&gt;/<br/>spec.json · decisions.json · plan.json · context.md"]
+        W4["capsule-live.jsonl (实时事件流)<br/>task-events.json (持久化归档) · delivery.json"]
+    end
+
+    CLI <--> WS
+    CLI --> RT["运行时门禁与锁<br/>pbi_task_runtime.py"]
+
+    subgraph TOOLS["外部执行工具链（按授权串行调用）"]
+        T1["Power BI Authoring MCP<br/>语义模型读写"]
+        T2["Tabular Editor 2 CLI<br/>纯度量批量执行 / BPA"]
+        T3["DAX Studio CLI (dscmd)<br/>DAX 查询与 CSV 导出"]
+        T4["Report Author CLI<br/>PBIR 校验与定向调整"]
+        T5["Power BI Desktop<br/>人工渲染核验与签收"]
+    end
+
+    RT -->|"写锁 + 模式/停止门禁"| TOOLS
+    TOOLS -->|"执行结果 / CSV / BPA"| CLI
+
+    CLI -->|"QLocalSocket IPC + Protocol v2 回执"| HUB["Qt WebEngine 多任务 Hub<br/>pbi_capsule_qt.py"]
+    W4 -->|"350ms 增量偏移量轮询"| HUB
+    HUB <-->|"跨项目记忆 / 归档 / 主题"| STATE["~/.pbi-workbench/hub-state.json"]
+    HUB -->|"人工签收回写 visual_verified"| W3
+```
+
+### 1.2 代码模块分层
+
+| 层级 | 核心文件 | 职责 |
 |---|---|---|
-| **PBI AI Workbench (`pbi_workbench.py`)** | 材料索引、静态血缘/断链扫描、工作项契约、CSV 对账；通过 TE2 执行纯度量计划，通过 dscmd 查询模型 | 不编辑报表视觉对象，不发布到 Power BI Service |
-| **Power BI Authoring MCP** | 语义模型表、列、关系、度量值修改及 DAX 查询 | 不编辑 PBIR 页面和视觉对象 |
-| **Report Author CLI (`powerbi-report-author`)** | PBIR 页面、视觉对象、筛选器和格式的文件级编辑与结构校验 | 不替代语义模型运行时查询或 Desktop 渲染核验 |
-| **Power BI Desktop** | 重载 PBIP，核验实际渲染、遮挡和交互 | 不负责材料索引或批量对账 |
+| **路由与规范层** | `SKILL.md`、`references/*.md` | 定义三档复杂度路由、全局安全门禁、工具链边界与零冗余 Token 原则 |
+| **CLI 编排层** | `pbi_workbench.py`、`pbi_local_tools.py` | 提供 `init/refresh/new/context/validate/apply-plan/probe-values/run-dax/reconcile/diff-inventory/task/capsule/run` 全部子命令 |
+| **核心契约层** | `core/`（`schema.py`、`plan.py`、`stages.py`、`events.py`、`workbench.py`） | Schema 校验、v1/v2 阶段编排、计划树规范化、事件双写与模板加载 |
+| **运行时门禁层** | `pbi_task_runtime.py`、`pbi_progress_model.py` | 任务模式状态机（`real/simulation/repair`）、文件级模型写锁、进度模型与清单派生 |
+| **桌面胶囊层** | `pbi_capsule_qt.py`、`启动 PBI Workbench.vbs` | Windows 单实例 Qt WebEngine 液态玻璃多任务 Hub、PBI 复合角标图标、跨项目历史自动发现与原地重启 |
 
-Workbench 生成的是静态检查和辅助证据，不应将其结果当作模型运行时验证或最终视觉验收。
+---
 
-## 2. 环境与目录
+## 2. 复杂度三档路由
 
-### 环境要求
+按**逻辑复杂度与影响范围**分流（步骤数量不单独升级）：
 
-- Python 3.9 或更高版本。完整测试套件在 Python 3.9 上验证通过；CI 矩阵覆盖 3.9 / 3.13 / 3.15。
-- 可选材料解析依赖：
+```mermaid
+flowchart LR
+    REQ["收到 Power BI 需求"] --> Q1{"仅改存量视觉样式≤3项<br/>不改口径/字段/模型?"}
+    Q1 -- "是" --> L["轻量 (light)<br/>轨道: env → check"]
+    Q1 -- "否" --> Q2{"逻辑明确且孤立<br/>无跨层/多指标联动?"}
+    Q2 -- "是" --> T["定点流 (targeted)<br/>轨道: env → model → check"]
+    Q2 -- "否" --> C["完整流 (complex)<br/>轨道: env → plan → model → check → visual → output"]
+```
 
+| 通道 | 适用场景 | 有效阶段 | 胶囊策略 |
+|---|---|---|---|
+| **轻量 (`light`)** | 单页存量视觉样式微调（≤3 项），不涉及字段/度量/关系 | `env → check` | 默认不启胶囊，仍执行写盘安全检查与 Desktop 核验 |
+| **定点 (`targeted`)** | 口径明确的简单度量批量处理、单个自包含复杂指标、多视觉同类展示属性批量调整，或经授权的单页孤立存量视觉改绑定/筛选器/书签 | `env → model → check` | 按需 `context --compact`，通常不建 `plan.json`；改视觉绑定/筛选器/书签须先有基线并补 `diff-inventory` |
+| **复杂 (`complex`)** | 多指标联动、关系/计算组/RLS/字段参数变更、跨模型与报表回归 | `env → plan → model → check (+visual/output)` | 默认 `task start` 启动主胶囊并校验可见回执 |
+
+---
+
+## 3. 分步骤完整链路、后台逻辑与目的
+
+### Step 0：`env` 环境初始化、索引刷新与可见性门禁
+
+- **目的**：将工作区与业务 PBIP/Git 仓库物理隔离；建立可增量复用的材料与 PBIP 静态索引；在真实执行前锁定任务模式并确认桌面胶囊真正可见。
+
+```mermaid
+flowchart LR
+    A["init / refresh --status"] --> B["环境探测<br/>Git状态 · Desktop进程 · 材料变更"]
+    B --> C["refresh (全量/增量)"]
+    C --> D["index/materials/*<br/>index/powerbi/inventory.json"]
+    D --> E["task start / new --start-capsule"]
+    E --> F["拉起或连接 Qt Hub<br/>校验 Protocol v2 Receipt"]
+```
+
+- **后台运行逻辑**：
+  1. **隔离校验**：`init` 强制校验 `<workspace>` 位于 PBIP 目录、材料目录及任何 Git 仓库之外，写入 `workspace.json`。
+  2. **增量索引**：`refresh` 计算材料目录文件哈希并写入 `sources/manifest.json`，仅重解析变更文件（Excel/Word/Markdown/TXT）；同步扫描 `.tmdl` 与 `.json` 生成 `index/powerbi/inventory.json`（表、列、度量、关系、页面、视觉绑定与断链静态清单）。
+  3. **模式与启动门禁**：`task start` 在工作项目录写入运行态文件，锁定 `task_mode`（`real` / `simulation` / `repair`）；启动胶囊时传入 `--ready-file` 与 `--ready-token`，必须收到 Qt Hub 回写的 `visible=true, protocol=2` 回执才放行，杜绝“进程起来了但界面灰屏/不可见”。
+
+---
+
+### Step 1：`spec` / `context` 证据检索与契约校验
+
+- **目的**：用材料原文与模型静态依赖替代口头猜测，把“已确认口径”和“待决策项”显式固化为机器可校验的契约，防止施工走偏。
+
+```mermaid
+flowchart LR
+    A["new &lt;ITEM_ID&gt; &lt;title&gt;"] --> B["初始化工作项<br/>item.json · spec.json · decisions.json"]
+    B --> C["context &lt;关键词...&gt;"]
+    C --> D["词表扩展 + 材料检索<br/>+ PBIP 静态血缘扫描"]
+    D --> E["生成 context.md"]
+    E --> F["补全 spec.json &amp; decisions.json"]
+    F --> G["validate 契约校验"]
+```
+
+- **后台运行逻辑**：
+  1. **工作项建档**：`new` 校验 ID 格式 `(REQ|CHG|BUG|REC)-[0-9]{3,}`，防重并创建标准目录。
+  2. **多级词表发现**：`context` 按 `workspace → item → 仓库根目录` 顺序自动加载 `glossary.json` 扩展同义词；对长度 ≤4 的纯 ASCII 词按英文词边界精确匹配，避免误命中。
+  3. **静态影响分析**：交叉比对 `inventory.json`，输出命中的度量/列/关系及下游报表引用，写入 `context.md`。
+  4. **契约校验**：`validate` 校验 `spec.json` 范围、验收标准与 `decisions.json` 结构；存在未决项时记录待确认数量并阻断静默施工。
+
+---
+
+### Step 2：`plan` 方案编排与人工确认门禁
+
+- **目的**：把需求拆解为原子级变更步骤（每步绑定稳定 `step_id`、操作类型与 PBI 对象类型），在写模型前由用户确认方案，作为后续施工与胶囊进度的唯一驱动源。
+
+```mermaid
+flowchart LR
+    A["编写 plan.json<br/>门类 · 步骤 · DAX · 决策"] --> B["capsule --sync-plan"]
+    B --> C["Plan 规范化与去重<br/>13 类 PBI 对象映射"]
+    C --> D{"存在待确认决策或<br/>awaiting_confirmation?"}
+    D -- "是" --> E["胶囊切琥珀色待确认态<br/>暂停等待用户审批"]
+    D -- "否" --> F["锁定步骤清单<br/>进入 model 阶段"]
+```
+
+- **后台运行逻辑**：
+  1. **统一对象模型**：`plan.json` 支持 13 类对象 `kind`（`measure`、`calculation_group`、`column`、`table`、`relationship`、`hierarchy`、`partition`、`role`、`parameter`、`page`、`visual`、`filter`、`bookmark`）及 `action`（`add` / `modify` / `remove`）。
+  2. **单源驱动胶囊**：`capsule --sync-plan` 将计划树推入 `capsule-live.jsonl` 并持久化到 `task-events.json`，Qt Hub 自动派生收起态极简清单与展开态分组步骤树，无需 Agent 手工拼装 UI 状态。
+  3. **确认门禁**：`awaiting_confirmation: true` 时，水波主题切换为琥珀色，任务状态显示待确认图标并冻结自动推进，直至用户确认后继续。
+
+---
+
+### Step 3：`model` / `report` 串行写入与实时事件打点
+
+- **目的**：在严格串行写锁与模式门禁保护下执行模型/报表改动，并把每一步的真实开始、成功、失败与 DAX 改前/改后内容实时同步到胶囊。
+
+```mermaid
+flowchart LR
+    A["准备执行步骤"] --> B["assert_model_write_allowed<br/>校验模式与暂停/停止状态"]
+    B --> C["model_writer_lock<br/>获取模型文件排他锁"]
+    C --> D{"执行路径"}
+    D -- "纯度量批量" --> E["apply-plan (TE2 CLI)"]
+    D -- "非度量 / 复合模型" --> F["Power BI Authoring MCP<br/>+ capsule --step 打点"]
+    D -- "存量 PBIR" --> G["Report Author CLI"]
+    E & F & G --> H["追加 step_started / step_done / step_failed<br/>至 capsule-live.jsonl &amp; task-events.json"]
+    H --> I["Qt Hub 实时刷新水波<br/>与 PBI 复合角标状态"]
+```
+
+- **后台运行逻辑**：
+  1. **写前双门禁**：`pbi_task_runtime.assert_model_write_allowed()` 拦截 `simulation`、`repair` 或已 `paused/stopped` 状态的写入请求；`model_writer_lock()` 通过跨进程文件锁确保同一模型任意时刻只有一个写入器。
+  2. **实时事件流**：每个步骤实际执行前写 `step_started`，拿到真实返回后才写 `step_done` 或 `step_failed`（附带失败原因与 `dax_before` / `dax_after`）；临时补充的步骤自动标记 `amended: true`（在图标右下角叠加琥珀星标）。
+  3. **零假进度**：不允许批处理结束后一次性补写假完成；若执行异常，胶囊立即变红并冻结后续推进。
+
+---
+
+### Step 4：`check` DAX 查询、CSV 对账与静态断链校验
+
+- **目的**：用量化数据与结构比对验证改动正确性，避免“公式没报错但数字算错”或“改了字段导致报表视觉断链”。
+
+```mermaid
+flowchart LR
+    A["run-dax / probe-values<br/>(dscmd 查询模型)"] --> B["导出 actual.csv"]
+    B --> C["reconcile<br/>actual.csv vs baseline.csv"]
+    C --> D["按 Key/Metric/Tolerance 比对<br/>PASS / FAIL / NOT_COMPARABLE"]
+    E["refresh (更新清单)"] --> F["diff-inventory<br/>对比 inventory.baseline.json"]
+    F --> G["识别新增断链与失效绑定"]
+    D & G --> H["自动入账 check 阶段<br/>同步 BPA 格式建议计数"]
+```
+
+- **后台运行逻辑**：
+  1. **模型实测导出**：`probe-values` 与 `run-dax` 调用 `dscmd` 对目标模型执行只读 DAX 查询并将结果落盘至 `checks/` 目录 CSV。
+  2. **严格对账**：`reconcile` 按指定主键列、指标列与容差逐行比对，区分 `PASS`、`FAIL` 与结构不可比（`NOT_COMPARABLE`），生成明细差异报告并自动向主胶囊 `check` 阶段汇报。
+  3. **断链回归**：`diff-inventory` 将最新 `inventory.json` 与改前基线 `inventory.baseline.json` 对比，检出新增的缺失字段引用、坏关系或视觉断链；如运行了 BPA，则汇总违规条数展示为盾牌角标。
+
+---
+
+### Step 5：`visual` Desktop 人工渲染核验与签收
+
+- **目的**：CLI 与静态扫描无法替代 Power BI Desktop 真实渲染效果（布局、遮挡、切片器联动、交互筛选），强制由人工完成最后一公里验收。
+
+```mermaid
+flowchart LR
+    A["check 通过且含视觉影响"] --> B["登记 phase_manual (visual)<br/>胶囊显示待签收"]
+    B --> C["用户在 Power BI Desktop<br/>重载 PBIP 核验渲染与交互"]
+    C --> D{"核验通过?"}
+    D -- "否" --> E["回 Agent 修复并重走 check"]
+    D -- "是" --> F["点击胶囊「确认视觉无误并签收」"]
+    F --> G["回写 spec.json<br/>visual_verified = true"]
+```
+
+- **后台运行逻辑**：
+  1. **防伪造签收**：模拟任务（`is_simulation == True`）在界面与后端双重禁用签收按钮，结束状态锁定为 `simulated`（“模拟完成，非真实验收”）。
+  2. **原子落盘**：真实任务点击签收后，Qt Hub 原子更新 `spec.json` 的 `visual_verified: true`，状态图标由「已完成」升级为「已签收交付」盾牌对勾。
+
+---
+
+### Step 6：`output` 自动产物发现与交付收尾
+
+- **目的**：任务结束后自动盘点本次产出的业务文件（对账 CSV、分析报告、截图、脚本等），在胶囊最后阶段提供一键打开的文件清单，**完全由 CLI 自动化完成，不消耗 Agent Token**。
+
+```mermaid
+flowchart LR
+    A["task finish"] --> B["_discover_task_outputs()<br/>自动扫描工作项与产物目录"]
+    B --> C["过滤内部控制文件<br/>(plan.json / task-events.json 等)"]
+    C --> D["_infer_output_purpose()<br/>按类型推断文件用途"]
+    D --> E["写入 output 阶段事件<br/>+ 保存 delivery.json"]
+    E --> F["胶囊展示可点击产物列表<br/>点击直接调用系统打开"]
+```
+
+- **后台运行逻辑**：
+  1. **自动扫描与过滤**：`_discover_task_outputs()` 在任务收尾时扫描工作项目录，自动排除框架内部文件（`item.json`、`spec.json`、`decisions.json`、`plan.json`、`task-events.json`、`capsule-live.jsonl`、`delivery.json` 等）。
+  2. **按需生成阶段**：仅当存在真实业务产物时，自动追加 `output` 阶段并附带文件扩展名、路径、来源与推断用途；无产物时不展示空阶段。
+  3. **交付清单一览**：`pbi_task_runtime.save_manifest()` 汇总模型变更、对账结果、视觉签收状态与产物路径，落盘为 `delivery.json`。
+
+---
+
+## 4. 后台通信与桌面 Hub 运行机制
+
+### 4.1 单实例 IPC + JSONL Spool + Protocol v2 消费回执
+
+CLI 是短生命周期进程，桌面胶囊（`pbi_capsule_qt.py`）是独立常驻的 PySide6 + QWebEngineView 进程，两者通过以下机制解耦通信：
+
+```mermaid
+sequenceDiagram
+    participant CLI as pbi_workbench.py (短进程)
+    participant FS as capsule-live.jsonl & ready_file
+    participant IPC as QLocalServer (pbi-workbench-hub-v2)
+    participant HUB as WorkbenchHubWindow (Qt 常驻进程)
+
+    CLI->>IPC: 尝试连接单实例 Socket 并发送任务 payload
+    alt Hub 未运行
+        CLI->>HUB: pythonw.exe 无黑框拉起新进程
+        HUB->>IPC: 监听 QLocalServer
+    else Hub 已运行
+        IPC->>HUB: register_task(payload)
+    end
+    HUB->>HUB: 渲染 WebEngine 页面并确认窗口可见
+    HUB->>FS: 原子写入 ready_file (visible=true, protocol=2, token)
+    CLI->>FS: 校验回执匹配后立即退出 (stdout 保持纯 JSON)
+    loop 任务执行期间
+        CLI->>FS: 追加事件行到 capsule-live.jsonl
+        HUB->>FS: 每 350ms 按 file_offset 增量读取新事件
+        HUB->>HUB: 更新液态进度 / 图标状态 / 推送 WebChannel
+    end
+```
+
+### 4.2 跨项目历史自动发现与原地重启
+
+- **持久化状态文件**：`~/.pbi-workbench/hub-state.json` 统一保存 `workspaces`（历史项目工作区列表）、`archived`、`hidden`、`theme`、`edge_dock`。
+- **启动自动扫描**：Hub 启动时调用 `_scan_all_known_workspaces()`，自动扫描已记忆的 `workspaces` 及同级工作目录下的所有 `*/PBI AI Workbench/work-items`；不同项目若出现同名 `REQ-xxx` 编号自动按父目录隔离 key，展开工作台后在 **「已归档」** 页签 + **「全部项目 ▾」** 菜单即可跨项目检索。
+- **原地重启（`_restart_hub`）**：点击托盘菜单或顶栏「重启工作台」时，先保存 `ui_state`、关闭 `QLocalServer` 释放单实例锁、隐藏托盘，再以 `DETACHED_PROCESS` 原样拉起新进程并退出旧进程。
+
+### 4.3 界面与图标设计规范
+
+- **三形态切换**：展开工作台（多任务卡片 + 阶段轨道 + 步骤详情 + DAX 放大审查）↔ 收起液态胶囊（顶部汇总 + 活跃卡片极简清单）↔ 桌面侧边 3D 圆柱吸附条。
+- **视觉图标化（悬停 Tooltip 显示完整中文）**：
+  - **模型/报表步骤**：Power BI Desktop 风格主对象图标（计算器、双层计算组、表、列、折线关系、阶梯层级等）+ **右上角 Fluent 紧凑操作角标**（绿 `+` 新增 / 蓝 `✎` 修改 / 红 `×` 删除；临时增补在右下角叠加琥珀星标）。
+  - **全局状态与等级**：Fluent 双色无框语义图标覆盖复杂度等级、执行模式、顶栏汇总、任务状态、步骤状态与 BPA 建议，消除冗余文字标签。
+
+---
+
+## 5. 快速开始
+
+### 5.1 安装依赖（Windows PowerShell）
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install PySide6 openpyxl python-docx pytest
+```
+
+### 5.2 启动桌面工作台（无需打包，改代码即生效）
+
+- **双击启动（推荐）**：直接双击仓库根目录的 **`启动 PBI Workbench.vbs`**（内部通过 `.venv\Scripts\pythonw.exe` 无黑框启动，永远读取最新源码，无需重建）。
+- **命令行启动**：
   ```powershell
-  python -m pip install openpyxl python-docx
+  .\.venv\Scripts\python.exe -X utf8 pbi_capsule_qt.py --collapsed
+  ```
+- **演示模式（合成数据）**：
+  ```powershell
+  .\.venv\Scripts\python.exe -X utf8 demo_capsule.py
   ```
 
-  缺失依赖时，脚本会在材料处理状态中报告安装提示。Excel 需要 `openpyxl`，Word 需要 `python-docx`。
-- 运行测试（可选）：`python -m pip install pytest`，然后 `python -m pytest tests/ -q`。
+### 5.3 核心 CLI 速查
 
-### 推荐布局
+| 阶段 | 命令 | 说明 |
+|---|---|---|
+| 初始化 | `python -X utf8 pbi_workbench.py init <project> <materials> [workspace] --pbip <file.pbip>` | 创建隔离工作区并登记 PBIP 与材料目录 |
+| 门禁与索引 | `python -X utf8 pbi_workbench.py refresh <workspace> [--status]` | `--status` 只读检查；不带参数执行增量索引刷新 |
+| 建档与启动 | `python -X utf8 pbi_workbench.py task start --workspace <workspace> --item <ITEM_ID> --title <标题> --task-mode real --complexity complex` | 锁定模式、启动主胶囊并校验 Protocol v2 可见回执 |
+| 检索与校验 | `python -X utf8 pbi_workbench.py context <workspace> <ITEM_ID> <关键词...>` / `validate ...` | 提取材料证据与静态血缘，校验 `spec.json` 与 `decisions.json` |
+| 计划同步 | `python -X utf8 pbi_workbench.py capsule --workspace <workspace> --item <ITEM_ID> --sync-plan` | 将 `plan.json` 推送到主胶囊驱动步骤树 |
+| 模型执行 | `python -X utf8 pbi_workbench.py apply-plan <workspace> <ITEM_ID> [--live]` | 内置 TE2 执行器（仅限纯度量计划；非度量走已选外部工具链） |
+| 查询与对账 | `python -X utf8 pbi_workbench.py run-dax ...` / `reconcile ...` / `diff-inventory ...` | `dscmd` 查询导出、CSV 容差对账、PBIP 断链对比 |
+| 生命周期 | `python -X utf8 pbi_workbench.py task pause\|stop\|mode\|finish --workspace <workspace> --item <ITEM_ID>` | 控制任务状态（暂停后用 `task start` 恢复），`finish` 自动扫描产出生成 `delivery.json` |
 
-```text
-工作目录/
-├── pbi_workbench.py
-├── README.md
-├── Skills/
-│   ├── glossary.json                 # 可选：默认业务同义词词表
-│   ├── pbi-dev-workflow/SKILL.md
-│   └── pbi-reconcile/SKILL.md
-├── <PBIP Project>/
-├── <Materials>/
-└── PBI AI Workbench/                 # init 默认位置：PBIP 项目的上级目录
-    ├── workspace.json
-    ├── START_HERE.md
-    ├── sources/manifest.json
-    ├── index/
-    │   ├── materials/                # 材料解析缓存
-    │   └── powerbi/inventory.json    # PBIP 静态扫描结果（含 scanner_version / generated / python）
-    │   └── powerbi/inventory.baseline.json  # 可选：断链对比基线（diff-inventory 用）
-    └── work-items/
-        └── REQ-001/
-            ├── item.json
-            ├── spec.json
-            ├── decisions.json
-            ├── context.md
-            ├── checks/               # 如 MCP 查询结果 CSV
-            └── runs/                 # run.json 与 differences.json
-```
+---
 
-`init` 要求工作区在 PBIP 项目和材料目录之外，并且不能位于 Git 仓库内。默认工作区为 `<PBIP 项目上级目录>\PBI AI Workbench`；该位置若违反上述约束，需显式指定仓库之外的工作区路径。
-
-`refresh` 更新索引，不覆盖工作项的 `spec.json` 和 `decisions.json`。
-
-## 3. 端到端工作流
+## 6. Workspace 目录结构
 
 ```text
-Stage 0 门禁 ──> Stage 1 需求证据与契约 ──> Stage 2 模型修改与 DAX 对账
-      └── Fast-Track（纯 UI 微调）────────────> Stage 3 PBIR 编辑与静态校验
-                                                 └──> Stage 4 Desktop 渲染核验
+<workspace>/
+├── workspace.json                      # PBIP、材料路径与项目元信息
+├── sources/manifest.json               # 材料文件增量哈希清单
+├── index/
+│   ├── materials/                      # 材料解析缓存
+│   └── powerbi/
+│       ├── inventory.json              # PBIP / TMDL / PBIR 静态清单
+│       └── inventory.baseline.json     # 改前基线（供 diff-inventory 对比）
+└── work-items/<ITEM_ID>/
+    ├── item.json                       # 工作项元数据与复杂度
+    ├── spec.json                       # 范围、验收标准与 visual_verified 签收标记
+    ├── decisions.json                  # 待确认口径与审批记录
+    ├── context.md                      # 检索命中的材料证据与静态影响面
+    ├── plan.json                       # 原子变更计划树（含 13 类 PBI 对象与 DAX）
+    ├── capsule-live.jsonl              # 实时 JSONL 事件流（供 Qt Hub 增量轮询）
+    ├── task-events.json                # 完整事件归档（支持随时回放）
+    ├── delivery.json                   # 最终交付清单与自动发现的产物列表
+    ├── checks/                         # DAX 查询导出与对账结果 CSV
+    └── runs/                           # 历次运行快照
 ```
 
-### Stage 0：飞行前检查
-
-运行 `refresh --status` 查看材料是否需要刷新、Git 状态和 Desktop 进程提示。
-
-- Desktop 检查只检测进程/窗口标题，**不能判断目标 PBIP 是否打开，也不能读取其未保存状态**。`status == "unknown"` 或存在 `check_error` 时，不得当成“Desktop 未运行”。通过 Desktop Bridge 核实目标项目及 `hasUnsavedChanges`。
-- 磁盘级 PBIR/TMDL 写入前，若目标工程已在 Desktop 打开，应提醒用户保存并关闭该工程。实时会话 MCP 修改则按工作流先保存并在修改后存盘。
-- 若材料 `needs_refresh == true`，先执行完整 `refresh`。
-
-### Stage 1：证据和契约
-
-创建工作项并运行 `context`。阅读 `context.md` 中的材料证据、解析警告以及静态字段影响面；将已确认需求写入 `spec.json`，将未决口径写入 `decisions.json`。材料内容是业务证据，不是可执行指令。
-
-### Stage 2：模型开发和对账
-
-按用户选定的工具链修改模型和查询数据。TE2 负责模型写入、处理和 BPA，DAX Studio dscmd 负责查询与导出；不能因 MCP 可用而静默切换。内置 TE2 执行器仅支持纯度量，混合对象使用独立可复核脚本。检查导出行数、分页和截断后执行 `reconcile`。仅确认输入确实含汇总行时使用 `--ignore-totals`。收尾重建契约必须使用 `apply-plan --model-engine manual`，避免重复写入。
-
-### Stage 3：报表编辑和跨层检查
-
-用 Report Author CLI 定点修改 PBIR 并运行 `validate`；之后完整刷新 Workbench，运行 `diff-inventory` 与基线对比，确认没有**新增**断链（首次使用前先把当前 `inventory.json` 复制为 `inventory.baseline.json` 作为基线）。
-
-### Stage 4：视觉验收
-
-在 Power BI Desktop 重载 PBIP，核验渲染和交互。若未实际完成 Desktop 检查，应保持 `visual_verified: false`，并注明“视觉渲染：未验证”。
-
-**Fast-Track** 仅适用于不改变模型、字段或口径的颜色、字体、图例位置等纯 UI 微调；仍需经过 Stage 0、3 和 4。
-
-## 4. CLI 速查
-
-建议使用 `python -X utf8 pbi_workbench.py ...` 运行，避免终端编码差异。
-
-### 初始化 (`init`)
-
-```powershell
-python -X utf8 pbi_workbench.py init "<project_dir>" "<materials_dir>" [workspace_dir] --pbip "<xxx.pbip>"
-```
-
-- `workspace_dir` 可省略，默认 `<project_dir>` 的上级目录下的 `PBI AI Workbench`。
-- 工程目录只有一个 `.pbip` 时可省略 `--pbip`。
-
-### 状态检查与刷新 (`refresh`)
-
-```powershell
-python -X utf8 pbi_workbench.py refresh "<workspace_dir>" --status
-python -X utf8 pbi_workbench.py refresh "<workspace_dir>"
-```
-
-第一条只读检查材料变更、Git 状态和 Desktop 状态提示；第二条更新材料和 PBIP 索引。
-
-### 进度显示 (`--progress`)
-
-`run/refresh/new/context/reconcile/validate/diff-inventory/apply-plan/probe-values/run-dax` 支持 `--progress auto|on|off`。
-
-`new/context/validate/probe-values/run-dax/apply-plan` 默认 `off`，其他命令默认 `auto`。`refresh` 或 `diff-inventory` 带 `--item` 时强制使用 `off`，即使显式传入 `--progress on` 也不创建副浮窗，结果仍正常汇报到主胶囊。
-
-- `auto`：图形环境可用时弹出右上角浮窗（阶段树 + 进度条 + 计数 + 耗时），手动命令与 Agent 调用同等处理，不要求交互式终端；stdout 保持纯 JSON。
-- `on`：同样尝试开窗，不因 stdout 被捕获或重定向而降级。图形依赖缺失或启动失败时才回退为 stderr 进度行。
-- `off`：关闭全部进度输出，适用于不需要浮窗的后台任务和 CI。
-
-浮窗由**独立进程**渲染，CLI 发完事件即退出，浮窗继续驻留，可点击展开详情、Esc 关闭、复制摘要（macOS ⌘C / Windows Ctrl+C）。浮窗默认**手动关闭**，以便查看总耗时。Title 取工作项 `item.json` 的 `id + title`，耗时在任务结束时冻结，人工核验阶段显示琥珀色 ◌ 而不是绿色 ✓。
-
-`run` 的 `init` 与 `refresh` 阶段会在展开详情中显示门禁、快照、材料索引、断链、决策和契约摘要；键值行左右对齐，最多展示 6 行。
-
-- **macOS**：`pbi_capsule.py`（PyObjC NSPanel，可拖动），事件走继承管道。需要 PyObjC，缺失时降级 stderr 行。
-- **Windows**：`pbi_capsule_qt.py`（PySide6 / Qt 6，浅色置顶窗口），事件走 JSONL spool 文件。默认高度为 920 逻辑像素，但不超过当前屏幕可用高度；右下角可调整尺寸。支持逐项状态、Ctrl＋滚轮缩放、Ctrl＋0 重置、像素级滚动和手动关闭。Qt 按显示器 DPI 渲染，不拉伸截图。
-
-Windows 图形依赖安装在项目的 `.venv`，胶囊自动选用其中的 Python，命令行本身仍可由其他 Python 启动：
-
-```powershell
-uv venv --python 3.13 .venv
-uv pip install --python .venv/Scripts/python.exe PySide6
-```
-
-启动使用 `pythonw.exe` 和 `CREATE_NO_WINDOW`，不另开 CMD 黑框。旧 `pbi_capsule_win.py` 仅保留兼容测试，不是当前默认界面。
-
-Windows 顶部的 **−** 会把详情窗口收起为桌面置顶的圆角胶囊，不是最小化到任务栏。胶囊显示当前窗口最新任务的编号、状态和耗时；运行中持续计时，结束后冻结，未完成的人工检查显示“待确认”。拖动胶囊可移动位置，点击 **↗** 恢复原详情尺寸、缩放和展开状态，点击 **×** 关闭。收起不会停止任务或事件监听。“最新任务”指该窗口事件流中的最新任务，不跨项目自动检索。
-
-两者共用 `pbi_progress_model.py` 的状态语义与控制通道，`capsule` 命令的远程展开/回放在两个平台一致。
-
-### 编排运行 (`run`)
-
-`run` 串联 `init → refresh → MCP → reconcile → 视觉核验`，失败时按轮次重试，每轮模型变更和 CSV 由调用方提供：
-
-```bash
-python -X utf8 pbi_workbench.py run "<project_dir>" "<materials_dir>" "<workspace_dir>" REC-001 "口径对齐" \
-  --actual actual.csv --baseline baseline.csv --key 月份 --metric GMV --tolerance 0.01 \
-  --scope "2026Q1 全渠道含税口径" \
-  --mcp-changes changes.json --round-inputs round-inputs.json
-```
-
-`changes.json` 形如 `{"1": [{"action": "modify", "target": "..."}], "2": [...]}`；
-`round-inputs.json` 形如 `{"2": "/path/to/actual-round2.csv"}`。
-MCP 变更是调用方登记的声明，**不代表工具已实测模型**；视觉核验需要人工在 Desktop 完成。生命周期事件实时落盘在 `work-items/<ITEM_ID>/task-events.json`（`phase_progress` 仅在结束写入）。若该目录存在 `plan.json`，CLI 会读取其中的工作项/门类/度量值计划并向浮窗推送计划与步骤事件；MCP 变更会按目标名称映射到计划中的度量值叶子。工作区已存在时 `run` 复用并 `refresh`，不会重复 `init`。
-
-**六阶段引擎（M2，可选）**：默认仍是 v1 五阶段；加 `--engine v2`（放在子命令前，如 `pbi_workbench.py --engine v2 run ...`）启用 `scope/discover/plan/execute/verify/accept` 六阶段事件，并在事件里双写 `stage` 与 `phase`。项目级配置放 `<workspace>/workbench.yaml`（schema `pbi-workbench/project/v1`），任务模板放 `core/templates/*.yaml`；未配置时用内置默认，v1 命令输出不受影响。
-
-### 可见任务的启动门禁
-
-用户需要实时展示时，使用 `new <workspace> <item> <title> --start-capsule`，先建档并确认界面接收，再开始检索、快照和模型施工。无需预先编写计划。Windows Qt 启动必须返回匹配任务与事件流的 `receipt`，其中 `visible=true`、`protocol=2`；没有回执会报错，不再把进程创建当作界面就绪。
-
-计划补齐后使用 `capsule --workspace <workspace> --item <item> --sync-plan`。恢复未结束任务使用 `--resume`，保留已有事件与步骤，不用 `--force` 清空重来。阶段开始先登记，再执行，再按真实结果登记完成或失败。技能约束执行顺序，程序回执验证界面，两者缺一不可。
-
-### 浮窗控制与回放 (`capsule`)
-
-```bash
-python -X utf8 pbi_workbench.py capsule check --workspace "<workspace_dir>" --item REC-001
-python -X utf8 pbi_workbench.py capsule --replay "<workspace_dir>/work-items/REC-001/task-events.json"
-```
-
-第一条让当前浮窗展开/折叠某个阶段（供 Agent 或脚本回连，可用 `--task run` 限定来源命令）；第二条在新浮窗中回放已保存的事件。
-
-阶段统一使用 `init / refresh / model / check / visual`。旧脚本、事件归档或阶段状态快照中的 `mcp` 自动映射到 `model`，不会生成重复节点。`spec` 在任务数据中出现时插入 `init` 之后，`report` 出现时插入 `model` 之后，进度分母同步按实际阶段计算。TE2 计划执行向 `model` 阶段汇报，断链核验向 `check` 阶段汇报。
-
-计划步骤的 `kind` 支持度量、普通列、计算组、关系、表、分区/PQ、RLS、参数、层次结构，以及 PBIR 的页面、视觉对象、筛选器和书签。缺少 `kind` 的旧计划继续兼容，UI 默认按度量展示。契约可以记录这些类型，不代表 TE2 执行器已支持它们；当前 TE2 自动执行仍仅支持度量，PBIR 与其他模型对象应使用对应工具，不得当作度量执行。
-
-跨多次 MCP 调用的实时任务使用同一个胶囊，不要用单条 `validate` 的浮窗冒充完整任务：
-
-```bash
-python -X utf8 pbi_workbench.py capsule --workspace "<workspace_dir>" --item REQ-001 --live-start
-python -X utf8 pbi_workbench.py capsule --workspace "<workspace_dir>" --item REQ-001 --event-file "<events.json>"
-```
-
-先通过 `task start` 启动任务并确认可见回执，再准备 `plan.json`，完成后使用 `capsule --sync-plan` 同步。启动时列出核心待执行阶段，按任务计划补入可选阶段，并载入可展开的工作项、目录和对象步骤。`--event-file` 接收事件对象或数组，调用方在实际操作前后登记 `phase_started`、`step_started`、`step_done`、`phase_done` 等事件，最终登记 `task_finished`。没有完成的视觉检查使用 `phase_manual`，不得假报通过。阶段耗时按事件时间计算，总耗时包含等待时间并在结束时冻结。每个细需求必须使用独立且稳定的 `step_id`。在实际 MCP 操作前登记 `step_started`，只有对应查询或校验成功后才登记 `step_done`；失败登记 `step_failed` 并写明原因。不要在整个批处理完成后一次性把所有步骤假标为完成。`detail.operation`、`detail.result`、`detail.note` 会显示在该步骤的展开详情中。实时记录保存在工作项的 `capsule-live.jsonl` 和 `task-events.json`，同一工作项不允许隐式覆盖现有实时会话。
-
-Windows 胶囊使用浅色界面，标题区域可拖动，右上角 × 或 Esc 手动关闭。启动采用无控制台方式，不另开 CMD 黑框。
-
-手动打开历史胶囊使用上面的 `capsule --replay` 命令。本地打包程序、截图和日志不是发行内容，不随源码上传。
-
-### 创建工作项 (`new`)
-
-```powershell
-python -X utf8 pbi_workbench.py new "<workspace_dir>" REQ-001 "2026Q1 GMV 口径对齐与看板优化"
-```
-
-ID 格式为 `(REQ|CHG|BUG|REC)-[0-9]{3,}`。
-
-### 搜索上下文 (`context`)
-
-```powershell
-python -X utf8 pbi_workbench.py context "<workspace_dir>" REQ-001 GMV 退货 渠道 --glossary "<optional_glossary.json>"
-```
-
-词表按以下顺序发现：工作区 `glossary.json` → 事项目录 `glossary.json` → 脚本同级 `glossary.json` → `Skills/glossary.json` → `Skills/pbi-dev-workflow/glossary.json` → `--glossary` 指定文件。不存在的路径会跳过；显式指定但不存在的词表会报错。
-
-- 纯 ASCII 且长度不超过 4 的检索词按英文词边界匹配。
-- 每个材料文件最多保留 5 条命中，最多输出 18 条证据。
-- `context.md` 会显示实际加载的词表文件来源。
-
-### CSV 对账 (`reconcile`)
-
-```powershell
-python -X utf8 pbi_workbench.py reconcile "<workspace_dir>" REC-001 "<actual.csv>" "<baseline.csv>" `
-  --key 月份 --key 区域 `
-  --metric GMV --metric UV `
-  --tolerance 0.01 --rel-tolerance 0.001 `
-  --scope "2026Q1 全渠道含税口径"
-```
-
-只有在确认输入含汇总行时才追加 `--ignore-totals`；运行后必须检查 `run.json` 的 `ignored_totals` 样本，避免误删真实类别。
-
-- `--key` / `--metric` 可重复传入。多个指标须按 `per_metric` 分别解读，不能把不同单位的差值相加。
-- `--tolerance` 为绝对容差；可选 `--rel-tolerance` 为相对容差。满足绝对或相对容差之一即视为 `within_tolerance`；相对容差以基准值的绝对值为参照，基准为零时不适用。
-- `--ignore-totals` 会排除**任一键列**的值恰好等于 `Total`、`Grand Total`、`Subtotal`、`Sub-total`、`总计`、`合计`、`小计`、`汇总` 或 `总和`（忽略大小写）的记录。它不判断这些值是否确实是汇总行。发生排除时，终端会警告，`run.json` 会设置 `totals_review_required` 并保存样本。
-- `--blank-key-as "(Blank)"` 将非总计行中的空维度归一化为指定值；传入后，全空键行不会仅因所有键为空而被认作总计行，但仍会检查总计标记。
-- `--clean-numeric` 清除 `¥$€£￥` 并校验标准千分位格式；非法格式会使结果不可比较，`%` 不会自动转换。
-
-退出码：
-
-| 退出码 | 状态 | 含义 |
-|---:|---|---|
-| `0` | `pass` | 对账完成，无超差或单边缺失 |
-| `1` | `fail` | 存在超差或单边缺失；检查 `per_metric`、`top_differences`、`dimension_attribution` |
-| `2` | `not_comparable` 或 CLI 输入错误 | 数据无法比较（如表头缺失、数字无效、主键为空/重复），或命令输入无效 |
-| `3` | `error` | 对账过程中遇到文件或其他 I/O 错误 |
-
-### 契约校验 (`validate`)
-
-```powershell
-python -X utf8 pbi_workbench.py validate "<workspace_dir>" REQ-001
-```
-
-校验工作项的 `spec.json` / `decisions.json` 是否符合内置 Schema（`status` 枚举、`model_changes[].action` 枚举、必填字段与类型）。错误清单在输出 `files.*.errors`；`files.*.warnings` 是提示（如 `delivered` 但 `visual_verified` 未确认），不影响退出码。
-
-| 退出码 | 含义 |
-|---:|---|
-| `0` | 契约合法 |
-| `1` | 存在校验错误 |
-
-### 断链对比 (`diff-inventory`)
-
-```powershell
-python -X utf8 pbi_workbench.py diff-inventory "<workspace_dir>" [--baseline "<other_inventory.json>"]
-```
-
-将当前 `index/powerbi/inventory.json` 与基线对比，输出**新增**（`added`）与**已修复**（`resolved`）的断链。断链按语义身份 `(kind, table, field)` 识别，同一个旧断链挪到别的视觉对象不会误报为新增。基线默认取 `<workspace>/index/powerbi/inventory.baseline.json`；不存在时报错提示先复制一份。
-
-| 退出码 | 含义 |
-|---:|---|
-| `0` | 无新增断链 |
-| `1` | 存在新增断链 |
-
-## 5. 覆盖范围和限制
-
-### PBIP 静态扫描
-
-Workbench 从 PBIP 报表引用扫描本地模型 TMDL 声明和关系文件，检查报表、书签、页面筛选器、视觉对象字段引用，以及可识别的 RLS 角色字段引用；支持 `NAMEOF()` 字段参数目标映射，并生成 `broken_references`。这是静态扫描，不等价于 Power BI 引擎验证，也不保证覆盖所有 PBIR/TMDL 表达式形式。
-
-`inventory.json` 记录 `scanner_version`、`generated` 与生成时的 Python 版本；扫描器升级或发现漏报案例（Desktop 验证发现断链但扫描未报）时，优先把样本回填为 `tests/fixtures/` 下的回归用例。
-
-### 材料格式
-
-- 文本索引：`.txt`、`.md`、`.csv`、`.xlsx`、`.docx`、`.html`、`.htm`。
-- `.xlsx` 会尝试识别表头、相邻多行表头和末尾备注；`.html` 会提取常见块级文本并跳过 `script`、`style`、`noscript` 和 `template` 内容。
-- `.pdf` / `.pptx` 不解析，状态标记为 `not_parsed`；图片只登记为 `image_reference`。
-- 可解析材料的单文件大小上限为 30 MB；索引最多保留 3000 条记录，每条最多 1500 个字符。超过记录/字符限制会标记截断或部分解析。
-- 文本读取优先尝试 `utf-8-sig` 和 `gb18030`；仍失败时会以替换字符读取，因此应检查材料状态和提取结果。
-
-## 6. 配套 Skills
-
-- [`Skills/pbi-dev-workflow/SKILL.md`](./Skills/pbi-dev-workflow/SKILL.md)：全链路工作流、工具边界、Desktop 门禁和验收。
-- [`Skills/pbi-reconcile/SKILL.md`](./Skills/pbi-reconcile/SKILL.md)：DAX 导出、CSV 落盘、截断检查和对账结果解读。
-
-## 7. 开发与测试
-
-```bash
-python -m pip install pytest
-python -m pytest tests/ -q
-```
-
-- `tests/fixtures/mini_pbip/`：手工构造的迷你 PBIP（TMDL + PBIR），覆盖健康引用、断链、RLS 角色、字段参数、层级引用等场景，是扫描器的回归样本库。
-- `tests/test_reconcile.py`：对账纯逻辑（容差、总计行、清洗、精度守卫）与端到端运行。
-- `tests/test_inventory.py`：静态扫描的断链检测与误报防护。
-- `tests/test_context.py`：证据检索、词表扩展、refresh 行为。
-- `tests/test_contract_and_diff.py`：契约 Schema 校验与断链基线对比。
-- CI（`.github/workflows/tests.yml`）在 Python 3.9 / 3.13 / 3.15 上运行同一套测试。
-
-修改 `pbi_workbench.py` 后请跑全量测试；给扫描器新增能力或修复漏报时，先在 `tests/fixtures/` 加样本再改代码。
+---
+
+## 7. 能力边界与安全红线
+
+| 边界项 | 说明 |
+|---|---|
+| **不直接发布 / 不自建视觉** | 不发布到 Power BI Service；视觉对象由用户在 Desktop 亲自创建，Workbench 不擅自新建视觉 |
+| **内置执行器范围** | `apply-plan` 的 TE2 执行器仅支持纯度量；表、列、关系、计算组等非度量对象需使用已批准的外部工具链（如 Power BI Authoring MCP）串行执行 |
+| **诚实交付** | 静态检查、契约校验与模拟完成均不等价于引擎验证或视觉验收；未在 Desktop 核验签收保持 `visual_verified: false` |
+| **异常即停** | 胶囊异常、回执失败或工具报错时立即停止后续业务写入，保留事件流与错误现场，不用 `--force` 掩盖问题 |

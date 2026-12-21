@@ -1,0 +1,120 @@
+{
+  "events": [
+    {
+      "event": "task_started",
+      "item": "REQ-DEMO-06",
+      "title": "全渠道净销售额口径统一（已完成）",
+      "task_mode": "real",
+      "time": "2026-12-18T17:14:56.256783+08:00"
+    },
+    {
+      "event": "phase_done",
+      "phase": "env",
+      "elapsed_seconds": 0.8,
+      "time": "2026-12-18T17:14:56.256783+08:00"
+    },
+    {
+      "event": "phase_done",
+      "phase": "refresh",
+      "elapsed_seconds": 1.2,
+      "time": "2026-12-18T17:15:56.256783+08:00"
+    },
+    {
+      "event": "phase_done",
+      "phase": "plan",
+      "elapsed_seconds": 1.5,
+      "time": "2026-12-18T17:16:56.256783+08:00"
+    },
+    {
+      "event": "phase_done",
+      "phase": "model",
+      "elapsed_seconds": 4.6,
+      "detail": {
+        "summary_lines": [
+          "修改 3 项 · BPA 0 建议"
+        ]
+      },
+      "time": "2026-12-18T17:18:56.256783+08:00"
+    },
+    {
+      "event": "phase_done",
+      "phase": "check",
+      "elapsed_seconds": 2.9,
+      "detail": {
+        "summary_lines": [
+          "全部在容差范围内 · 净差额 0.00"
+        ]
+      },
+      "time": "2026-12-18T17:20:56.256783+08:00"
+    },
+    {
+      "event": "phase_done",
+      "phase": "visual",
+      "elapsed_seconds": 1.0,
+      "detail": {
+        "summary_lines": [
+          "已签收交付"
+        ]
+      },
+      "time": "2026-12-18T17:22:56.256783+08:00"
+    },
+    {
+      "event": "phase_done",
+      "phase": "output",
+      "elapsed_seconds": 0.2,
+      "detail": {
+        "summary_lines": [
+          "自动归集 3 个产出文件（点击可直接打开）"
+        ],
+        "outputs": [
+          {
+            "name": "deneb-sales-trend.md",
+            "path": "C:\\Users\\yuanbo.zhang\\OneDrive - L'Oréal\\Documents\\工作目录\\PBI-AI-Workbench-CLI\\demo_cases\\work-items\\REQ-DEMO-06\\deneb-sales-trend.md",
+            "ext": "MD",
+            "source": "工作项产出",
+            "purpose": "Deneb 销售趋势图字段绑定与切片器说明"
+          },
+          {
+            "name": "apply-net-sales.csx",
+            "path": "C:\\Users\\yuanbo.zhang\\OneDrive - L'Oréal\\Documents\\工作目录\\PBI-AI-Workbench-CLI\\demo_cases\\work-items\\REQ-DEMO-06\\apply-net-sales.csx",
+            "ext": "CSX",
+            "source": "工作项产出",
+            "purpose": "Tabular Editor 批量更新净销售额与毛利度量脚本"
+          },
+          {
+            "name": "reconcile-summary.csv",
+            "path": "C:\\Users\\yuanbo.zhang\\OneDrive - L'Oréal\\Documents\\工作目录\\PBI-AI-Workbench-CLI\\demo_cases\\work-items\\REQ-DEMO-06\\reconcile-summary.csv",
+            "ext": "CSV",
+            "source": "工作项产出",
+            "purpose": "全渠道对账明细结果（3 列 · 2 行）"
+          }
+        ]
+      },
+      "time": "2026-12-18T17:22:56.256783+08:00"
+    },
+    {
+      "event": "checklist_updated",
+      "focus": "全部校验与签收已完成",
+      "steps": [
+        {
+          "title": "对齐全渠道净销售额口径并确认方案",
+          "status": "done"
+        },
+        {
+          "title": "批量更新 3 项核心度量并过 BPA 质检",
+          "status": "done"
+        },
+        {
+          "title": "完成 DAX 对数校验与 Desktop 渲染签收",
+          "status": "done"
+        }
+      ],
+      "time": "2026-12-18T17:22:56.256783+08:00"
+    },
+    {
+      "event": "task_finished",
+      "ok": true,
+      "time": "2026-12-18T17:22:56.256783+08:00"
+    }
+  ]
+}

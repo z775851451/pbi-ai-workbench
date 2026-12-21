@@ -335,11 +335,40 @@ def apply_plan_with_te2(
         "stderr_tail": bpa_report["stderr_tail"],
     }
 
+def _find_desktop_database_for_server(target_server: str) -> str | None:
+    """Resolve the Analysis Services database ID for a local Power BI Desktop port."""
+    text = (target_server or "").strip().lower()
+    if not (text.startswith("localhost:") or text.startswith("127.0.0.1:")):
+        return None
+    port = text.split(":", 1)[1].strip()
+    if not port.isdigit():
+        return None
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if not local_app:
+        return None
+    as_root = Path(local_app) / "Microsoft" / "Power BI Desktop" / "AnalysisServicesWorkspaces"
+    if not as_root.is_dir():
+        return None
+    for ws_dir in as_root.iterdir():
+        data_dir = ws_dir / "Data"
+        port_file = data_dir / "msmdsrv.port.txt"
+        if not port_file.is_file():
+            continue
+        raw_port = port_file.read_bytes().replace(b"\x00", b"").decode("utf-8", errors="ignore").strip()
+        if raw_port == port:
+            db_files = sorted(data_dir.glob("*.db.xml"))
+            if db_files:
+                stem = db_files[0].name[:-len(".db.xml")]
+                return stem.rsplit(".", 1)[0] if "." in stem else stem
+    return None
+
+
 def run_dscmd_query(
     cfg: dict,
     dax_query: str,
     server: str | None = None,
     timeout: int = 60,
+    database: str | None = None,
 ) -> dict:
     dscmd = find_dscmd_executable(cfg)
     if dscmd is None:
@@ -350,6 +379,7 @@ def run_dscmd_query(
     target_server = server or cfg.get("pbip")
     if not target_server:
         raise ValueError("No server specified and 'pbip' is missing in workspace.json.")
+    resolved_db = database or _find_desktop_database_for_server(str(target_server))
 
     with tempfile.TemporaryDirectory(prefix="pbiwb-dax-") as tmp_dir:
         tmp = Path(tmp_dir)
@@ -363,11 +393,15 @@ def run_dscmd_query(
             str(out_file),
             "--server",
             str(target_server),
+        ]
+        if resolved_db:
+            cmd.extend(["-d", str(resolved_db)])
+        cmd.extend([
             "-f",
             str(query_file),
             "-t",
             "JSON",
-        ]
+        ])
         proc = subprocess.run(
             cmd,
             capture_output=True,

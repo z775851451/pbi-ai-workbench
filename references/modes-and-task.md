@@ -12,7 +12,7 @@
 
 ```powershell
 
-python -X utf8 pbi_workbench.py task start --workspace "<workspace>" --item <ITEM_ID> --title "<任务标题>" --task-mode real
+python -X utf8 pbi_workbench.py task start --workspace "<workspace>" --item <ITEM_ID> --title "<任务标题>" --task-mode real --complexity complex
 python -X utf8 pbi_workbench.py task status --workspace "<workspace>" --item <ITEM_ID>
 python -X utf8 pbi_workbench.py task pause --workspace "<workspace>" --item <ITEM_ID> --reason "<暂停原因>"
 python -X utf8 pbi_workbench.py task mode --workspace "<workspace>" --item <ITEM_ID> --task-mode repair --reason "<修复原因>"
@@ -24,6 +24,7 @@ python -X utf8 pbi_workbench.py task stop --workspace "<workspace>" --item <ITEM
 以上按情形选择，**不是依次全部执行**。语义要点：
 
 - `--task-mode` 已实现 `real` / `simulation` / `repair`；`new` 也接受该参数。模拟/修复测试用临时工作区并传相应模式，不以 `real` 启动测试。
+- `--complexity` 支持三档：`light`（轻量，默认 `env → check`）、`targeted`（定点流，默认 `env → model → check`）、`complex`（完整流，默认 `env → plan → model → check`），持久化到 `item.json` 并透传胶囊；若 `apply-plan` 检测到非度量对象、未决口径、`visuals` 或多门类变更，CLI 会自动将其升档为 `complex`（只升不降）。
 - `task start --headless` 只记事件、无窗口可见承诺，只适合明确允许无界面的隔离测试。**可见启动既要窗口启动回执，也要后续事件消费回执**；命令已发出或 spool 已写入 ≠ 画面已更新。
 - `mode` 会把任务暂停；切回 `real` 不自动恢复，须用户明确同意后 `task start`。
 - `stop` 为终止：不重开该任务，不用 resume/force 继续旧队列。

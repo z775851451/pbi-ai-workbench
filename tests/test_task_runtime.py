@@ -21,7 +21,8 @@ def test_simulation_blocks_executor_and_finishes_honestly(workspace, monkeypatch
     }), encoding='utf-8')
     monkeypatch.setattr(pbi.pbi_local_tools, 'apply_plan_with_te2', lambda *a, **kw: pytest.fail('must not execute'))
     with pytest.raises(ValueError, match='Model write blocked'):
-        pbi.apply_plan(workspace, 'REQ-990', model_engine='te2')
+        pbi.apply_plan(
+            workspace, 'REQ-990', model_engine='te2', confirm=True)
     result = task(workspace, 'finish-simulation')
     assert result['ok'] and result['simulation']
     assert result['delivery']['execution']['state'] == 'simulated'
@@ -113,7 +114,8 @@ def test_stop_during_preparation_blocks_executor(workspace, monkeypatch):
         return result
     monkeypatch.setattr(pbi, 'validate_item', validate)
     monkeypatch.setattr(pbi.pbi_local_tools, 'apply_plan_with_te2', lambda *a, **kw: pytest.fail('stopped executor ran'))
-    result = pbi.apply_plan(workspace, 'REQ-990', model_engine='te2')
+    result = pbi.apply_plan(
+        workspace, 'REQ-990', model_engine='te2', confirm=True)
     assert not result['ok']
     assert runtime.load_state(folder)['state'] == 'stopped'
 
@@ -157,6 +159,29 @@ def test_inflight_real_result_is_recorded_after_simulated_close(workspace):
     assert manifest['recorded_actual_steps'][0]['id'] == 'M1'
     events = json.loads((folder/'task-events.json').read_text(encoding='utf-8'))['events']
     assert events[-1]['event'] == 'model_result_recorded' and not events[-1].get('simulation')
+
+
+def test_amended_steps_are_included_in_delivery_manifest(workspace):
+    pbi.new_item(workspace, 'REQ-990', '真实')
+    folder = workspace / 'work-items' / 'REQ-990'
+    pbi.write(folder / 'plan.json', {
+        'title': '真实',
+        'work_items': [{'steps': [{
+            'id': 'M1', 'action': 'add', 'name': 'Sales[Net Sales]',
+        }]}],
+    })
+    pbi.write(folder / 'task-events.json', {'events': [{
+        'event': 'step_planned',
+        'phase': 'model',
+        'step': {
+            'id': 'M2', 'action': 'add', 'name': 'Sales[Returns]',
+            'amended': True,
+        },
+    }]})
+
+    manifest = runtime.delivery_manifest(folder, 'REQ-990')
+
+    assert manifest['uncompleted_steps'] == ['M1', 'M2']
 
 
 def test_terminal_ui_resume_does_not_reopen_execution(workspace, monkeypatch):

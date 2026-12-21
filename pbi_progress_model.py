@@ -14,26 +14,46 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-CORE_PHASE_ORDER = ["init", "refresh", "model", "check", "visual"]
-OPTIONAL_PHASE_ORDER = {"spec": ("after", "init"), "report": ("after", "model")}
-PHASE_TITLES = {
-    "init": "门禁与改前快照",
-    "spec": "口径确认与契约",
-    "refresh": "索引与字段摸底",
-    "model": "模型施工与 BPA",
-    "report": "报表视觉施工",
-    "check": "对数与断链核验",
-    "visual": "渲染核验与签收",
+CORE_PHASE_ORDER = ["env", "plan", "model", "check"]
+COMPLEXITY_LEVELS = ("light", "targeted", "complex")
+COMPLEXITY_LABELS = {
+    "light": "轻量",
+    "targeted": "定点流",
+    "complex": "完整流",
 }
-PHASE_ALIASES = {"mcp": "model"}
+COMPLEXITY_PHASE_ORDERS = {
+    "light": ["env", "check"],
+    "targeted": ["env", "model", "check"],
+    "complex": ["env", "plan", "model", "check"],
+}
+OPTIONAL_PHASE_ORDER = {
+    "spec": ("after", "env"),
+    "refresh": ("after", "env"),
+    "plan": ("after", "env"),
+    "report": ("after", "model"),
+    "visual": ("after", "check"),
+    "output": ("after", "visual"),
+}
+PHASE_TITLES = {
+    "env": "env",
+    "spec": "spec",
+    "refresh": "refresh",
+    "plan": "plan",
+    "model": "model",
+    "report": "report",
+    "check": "check",
+    "visual": "visual",
+    "output": "output",
+}
+PHASE_ALIASES = {"init": "env", "mcp": "model", "bpa": "model"}
 PHASE_ORDER = CORE_PHASE_ORDER.copy()
 # Kept for the older renderers; numbering is supplied by the visible timeline.
 PHASE_LABELS = PHASE_TITLES.copy()
 KIND_LABELS = {
-    "measure": "度量", "column": "列", "calculation_group": "计算组",
-    "relationship": "关系", "table": "表", "partition": "分区/PQ",
-    "role": "RLS", "parameter": "参数", "hierarchy": "层次结构",
-    "page": "页面", "visual": "视觉对象", "filter": "筛选器", "bookmark": "书签",
+    "measure": "measure", "column": "column", "calculation_group": "calculation_group",
+    "relationship": "relationship", "table": "table", "partition": "partition",
+    "role": "role", "parameter": "parameter", "hierarchy": "hierarchy",
+    "page": "page", "visual": "visual", "filter": "filter", "bookmark": "bookmark",
 }
 
 ROW_H = 17
@@ -144,21 +164,54 @@ def normalize_phases(raw_phases):
     return normalized
 
 
-def get_effective_phase_order(phases):
-    """Core phases plus present optional phases; append unknown names in order."""
+def get_effective_phase_order(phases, *, complexity="complex"):
+    """Core phases for complexity plus present optional phases; insert custom phases by anchor or append."""
     present = []
-    for phase in phases or []:
-        if isinstance(phase, dict):
-            phase = phase.get("id") or phase.get("phase")
-        phase = normalize_phase(phase)
-        if phase and phase not in present:
+    after_map = {}
+    if isinstance(phases, dict):
+        items = phases.items()
+    else:
+        items = (
+            ((entry.get("id") or entry.get("phase")), entry)
+            if isinstance(entry, dict) else (entry, {})
+            for entry in (phases or [])
+        )
+    for raw_phase, raw_entry in items:
+        phase = normalize_phase(raw_phase)
+        if not phase:
+            continue
+        if phase not in present:
             present.append(phase)
-    order = CORE_PHASE_ORDER.copy()
+        if isinstance(raw_entry, dict) and phase not in after_map:
+            raw_after = raw_entry.get("after") or (raw_entry.get("detail") or {}).get("after")
+            if isinstance(raw_after, str) and raw_after.strip():
+                after_map[phase] = normalize_phase(raw_after.strip())
+
+    order = COMPLEXITY_PHASE_ORDERS.get(complexity, CORE_PHASE_ORDER).copy()
     for phase, (position, anchor) in OPTIONAL_PHASE_ORDER.items():
+        if phase == "output" or phase in order:
+            continue
         if phase in present:
-            index = order.index(anchor) + (position == "after")
-            order.insert(index, phase)
-    order.extend(phase for phase in present if phase not in order)
+            if anchor in order:
+                index = order.index(anchor) + (position == "after")
+                order.insert(index, phase)
+            else:
+                order.append(phase)
+
+    anchor_offsets = {}
+    for phase in present:
+        if phase in order or phase == "output":
+            continue
+        anchor = after_map.get(phase)
+        if anchor and anchor in order:
+            base_idx = order.index(anchor)
+            offset = anchor_offsets.get(anchor, 0) + 1
+            order.insert(base_idx + offset, phase)
+            anchor_offsets[anchor] = offset
+        else:
+            order.append(phase)
+    if "output" in present and "output" not in order:
+        order.append("output")
     return order
 
 
@@ -431,7 +484,7 @@ class CapsuleModel:
             payload = dict(category)
             payload["work_item_id"] = work_item_id
             key = (work_item_id, category.get("id"))
-            self.categories.setdefault(key, payload)
+            self.categories[key] = {**self.categories.get(key, {}), **payload}
             self._expand_root(payload)
             for step in category.get("steps") or []:
                 item = dict(step)
@@ -439,14 +492,14 @@ class CapsuleModel:
                 item["category_id"] = category.get("id")
                 step_id = self._step_id(item)
                 if step_id:
-                    self.steps.setdefault(step_id, item)
+                    self.steps[step_id] = {**self.steps.get(step_id, {}), **item}
                     self.step_states.setdefault(step_id, "pending")
         for step in work_item.get("steps") or []:
             item = dict(step)
             item["work_item_id"] = work_item_id
             step_id = self._step_id(item)
             if step_id:
-                self.steps.setdefault(step_id, item)
+                self.steps[step_id] = {**self.steps.get(step_id, {}), **item}
                 self.step_states.setdefault(step_id, "pending")
 
     def _touch_phase(self, phase):
@@ -513,14 +566,38 @@ class CapsuleModel:
                 entry = self.phases[phase]
                 entry["detail"] = merge_detail(entry.get("detail"), event.get("detail"))
         elif kind == "goal_planned":
+            old_states = self.step_states
+            old_details = self.step_details
             self.plan = event.get("goal") or {}
+            self.work_items = []
+            self.categories = {}
+            self.steps = {}
+            self.step_states = {}
+            self.step_details = {}
             self._touch_plan_phases(self.plan)
+            for work_item in self.plan.get("work_items") or []:
+                self.work_items.append(work_item)
+                self._register_nested(work_item)
+            for step_id in self.steps:
+                self.step_states[step_id] = old_states.get(step_id, "pending")
+                if step_id in old_details:
+                    self.step_details[step_id] = old_details[step_id]
         elif kind == "work_item_planned":
             work_item = event.get("work_item") or {}
             phase = work_item.get("phase") or phase
             if phase:
                 work_item["phase"] = phase
-            self.work_items.append(work_item)
+            work_item_id = work_item.get("id")
+            existing_index = next(
+                (index for index, existing in enumerate(self.work_items)
+                 if existing.get("id") == work_item_id),
+                None,
+            )
+            if existing_index is None:
+                self.work_items.append(work_item)
+            else:
+                self.work_items[existing_index] = {
+                    **self.work_items[existing_index], **work_item}
             self._touch_plan_phases(work_item)
             if phase:
                 self._touch_phase(phase)
@@ -532,15 +609,15 @@ class CapsuleModel:
             category = event.get("category") or {}
             self._touch_plan_phases(category)
             key = (category.get("work_item_id"), category.get("id"))
-            if key not in self.categories:
-                self.categories.setdefault(key, category)
-                self._expand_root(category)
+            self.categories[key] = {**self.categories.get(key, {}), **category}
+            self._expand_root(category)
         elif kind == "step_planned":
             step = event.get("step") or {}
             self._touch_plan_phases(step)
             step_id = self._step_id(step)
             if step_id:
-                self.steps.setdefault(step_id, step)
+                previous = self.steps.get(step_id, {})
+                self.steps[step_id] = {**previous, **step}
                 self.step_states.setdefault(step_id, "pending")
         elif kind in {"step_started", "step_done", "step_failed", "step_manual"}:
             step_id = event.get("step_id")
@@ -557,6 +634,13 @@ class CapsuleModel:
                     detail["reason"] = event["reason"]
         elif kind == "round_started":
             self.round = event.get("round", self.round)
+        elif kind == "phase_progress" and phase:
+            self._touch_phase(phase)
+            entry = self.phases[phase]
+            entry["state"] = "running"
+            entry["detail"] = merge_detail(
+                entry.get("detail"), event.get("detail"))
+            self._record(phase, event, "running")
         elif kind in {"phase_started", "phase_done", "phase_failed", "phase_manual"}:
             self._touch_phase(phase)
             if kind == "phase_started":
@@ -577,6 +661,8 @@ class CapsuleModel:
                     entry.get("detail"), event.get("detail"))
                 if event.get("reason"):
                     entry["reason"] = event["reason"]
+                elif state == "done":
+                    entry.pop("reason", None)
                 if state == "fail":
                     self.expanded.add(phase)
                     self.expanded.add("phase:{}/rounds".format(phase))
@@ -936,3 +1022,210 @@ def _pid_alive(pid):
         return True
     except OSError:
         return False
+
+
+CHECKLIST_STATUS_ALIASES = {
+    "running": "in_progress",
+    "active": "in_progress",
+    "fail": "failed",
+    "error": "failed",
+    "manual": "in_progress",
+    "review": "in_progress",
+}
+VALID_CHECKLIST_STATUSES = {"pending", "in_progress", "done", "failed", "skipped"}
+
+
+def normalize_checklist_items(raw_items, *, max_items=6):
+    """Normalize custom checklist items and clamp to at most ``max_items``."""
+    if not isinstance(raw_items, list):
+        return []
+    cleaned = []
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            continue
+        title = str(entry.get("title") or "").strip()
+        if not title:
+            continue
+        raw_status = str(entry.get("status") or "pending").strip()
+        status = CHECKLIST_STATUS_ALIASES.get(raw_status, raw_status)
+        if status not in VALID_CHECKLIST_STATUSES:
+            status = "pending"
+        item = {"title": title, "status": status}
+        if entry.get("badge"):
+            item["badge"] = str(entry["badge"]).strip()
+        cleaned.append(item)
+    if len(cleaned) <= max_items:
+        return cleaned
+    head = cleaned[: max_items - 1]
+    tail = cleaned[max_items - 1 :]
+    tail_done = sum(1 for entry in tail if entry["status"] == "done")
+    tail_total = len(tail)
+    tail_status = (
+        "failed" if any(entry["status"] == "failed" for entry in tail)
+        else "in_progress" if any(entry["status"] == "in_progress" for entry in tail)
+        else "done" if tail_done == tail_total
+        else "pending"
+    )
+    head.append({
+        "title": f"其余 {tail_total} 项阶段任务 ({tail_done}/{tail_total})",
+        "status": tail_status,
+    })
+    return head
+
+
+def _pick_active_step(items):
+    """Select the single most relevant step to display in the compact capsule."""
+    if not items:
+        return None
+    for target_status in ("failed", "in_progress", "pending"):
+        for entry in items:
+            if entry.get("status") == target_status:
+                return entry
+    for entry in reversed(items):
+        if entry.get("status") == "done":
+            return entry
+    return items[0]
+
+
+def derive_checklist(
+    phases,
+    categories,
+    steps_by_id,
+    *,
+    custom_checklist=None,
+    awaiting_plan_confirmation=False,
+    visual_verified=False,
+):
+    """Build 3-6 human-readable milestone items for the collapsed capsule."""
+    custom = normalize_checklist_items(custom_checklist or [], max_items=6)
+    if custom:
+        done = sum(1 for entry in custom if entry["status"] == "done")
+        return {
+            "checklist": custom,
+            "checklist_done": done,
+            "checklist_total": len(custom),
+            "active_step": _pick_active_step(custom),
+        }
+
+    def phase_status(pid):
+        return (phases.get(pid) or {}).get("status", "pending")
+
+    def map_phase_state(st):
+        if st == "failed":
+            return "failed"
+        if st == "done":
+            return "done"
+        if st in ("running", "manual", "review"):
+            return "in_progress"
+        return "pending"
+
+    def steps_state(step_list):
+        if not step_list:
+            return None
+        statuses = [st.get("status", "pending") for st in step_list]
+        if any(s == "failed" for s in statuses):
+            return "failed"
+        if all(s == "done" for s in statuses):
+            return "done"
+        if any(s in ("running", "manual", "done") for s in statuses):
+            return "in_progress"
+        return "pending"
+
+    items = []
+
+    env_st = phase_status("env")
+    ref_st = phase_status("refresh")
+    if "failed" in (env_st, ref_st):
+        prep_state = "failed"
+    elif "running" in (env_st, ref_st):
+        prep_state = "in_progress"
+    elif env_st == "done" and ref_st in ("done", "pending"):
+        prep_state = "done"
+    else:
+        prep_state = map_phase_state(env_st)
+    items.append({"title": "环境与索引准备", "status": prep_state})
+
+    plan_st = phase_status("plan")
+    if plan_st == "failed":
+        plan_item = {"title": "确认方案与业务口径", "status": "failed"}
+    elif awaiting_plan_confirmation:
+        plan_item = {"title": "确认方案与业务口径", "status": "in_progress", "badge": "待确认"}
+    elif plan_st == "done":
+        plan_item = {"title": "确认方案与业务口径", "status": "done"}
+    elif plan_st == "running":
+        plan_item = {"title": "确认方案与业务口径", "status": "in_progress"}
+    else:
+        plan_item = {"title": "确认方案与业务口径", "status": "pending"}
+    items.append(plan_item)
+
+    exec_cats = []
+    for cat in (categories or {}).values():
+        c_exec = normalize_phase(cat.get("execution_phase") or cat.get("phase") or "model")
+        if c_exec in ("model", "report"):
+            exec_cats.append((c_exec, cat))
+
+    model_st = phase_status("model")
+    report_st = phase_status("report")
+
+    if 1 <= len(exec_cats) <= 2:
+        for c_exec, cat in exec_cats:
+            c_steps = cat.get("steps") or []
+            c_total = len(c_steps)
+            c_done = sum(1 for st in c_steps if st.get("status") == "done")
+            st_val = steps_state(c_steps) or map_phase_state(phase_status(c_exec))
+            if phase_status(c_exec) == "failed":
+                st_val = "failed"
+            elif phase_status(c_exec) == "done" and st_val != "failed":
+                st_val = "done"
+            suffix = f" ({c_done}/{c_total})" if c_total > 0 else ""
+            items.append({"title": f"{cat.get('name') or '执行模型变更'}{suffix}", "status": st_val})
+    else:
+        model_steps = [
+            st for st in (steps_by_id or {}).values()
+            if normalize_phase(st.get("execution_phase") or "model") == "model"
+        ]
+        m_total = len(model_steps)
+        m_done = sum(1 for st in model_steps if st.get("status") == "done")
+        m_state = steps_state(model_steps) or map_phase_state(model_st)
+        if model_st == "failed":
+            m_state = "failed"
+        elif model_st == "done" and m_state != "failed":
+            m_state = "done"
+        elif model_st == "running" and m_state == "pending":
+            m_state = "in_progress"
+        suffix = f" ({m_done}/{m_total})" if m_total > 0 else ""
+        items.append({"title": f"执行模型变更{suffix}", "status": m_state})
+
+        has_report_phase = "report" in (phases or {}) or any(c_exec == "report" for c_exec, _ in exec_cats)
+        if has_report_phase:
+            report_steps = [
+                st for st in (steps_by_id or {}).values()
+                if normalize_phase(st.get("execution_phase") or "") == "report"
+            ]
+            r_state = steps_state(report_steps) or map_phase_state(report_st)
+            if report_st == "failed":
+                r_state = "failed"
+            elif report_st == "done" and r_state != "failed":
+                r_state = "done"
+            items.append({"title": "报表视觉与结构变更", "status": r_state})
+
+    check_st = phase_status("check")
+    items.append({"title": "DAX 验证与数据对账", "status": map_phase_state(check_st)})
+
+    if "visual" in (phases or {}):
+        vis_st = phase_status("visual")
+        if vis_st == "done" or visual_verified:
+            items.append({"title": "Desktop 渲染核验与签收", "status": "done"})
+        elif vis_st in ("manual", "review"):
+            items.append({"title": "Desktop 渲染核验与签收", "status": "in_progress", "badge": "待签收"})
+        else:
+            items.append({"title": "Desktop 渲染核验与签收", "status": map_phase_state(vis_st)})
+
+    items = normalize_checklist_items(items, max_items=6)
+    done_cnt = sum(1 for entry in items if entry["status"] == "done")
+    return {
+        "checklist": items,
+        "checklist_done": done_cnt,
+        "checklist_total": len(items),
+        "active_step": _pick_active_step(items),
+    }

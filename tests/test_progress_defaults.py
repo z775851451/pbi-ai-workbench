@@ -8,6 +8,7 @@ from conftest import pbi
 
 
 COMMAND_ARGS = {
+    "init": ["project", "materials"],
     "new": ["workspace", "REQ-001", "新增度量"],
     "context": ["workspace", "REQ-001", "Sales"],
     "validate": ["workspace", "REQ-001"],
@@ -42,7 +43,10 @@ def invoke(monkeypatch, command, extra=()):
     return seen
 
 
-@pytest.mark.parametrize("command", ["new", "context", "validate", "probe-values", "run-dax"])
+@pytest.mark.parametrize(
+    "command",
+    ["init", "new", "context", "validate", "probe-values", "run-dax", "refresh", "diff-inventory"],
+)
 def test_lightweight_commands_default_off(monkeypatch, capsys, command):
     seen = invoke(monkeypatch, command)
     assert seen["args"].progress == "off"
@@ -51,7 +55,10 @@ def test_lightweight_commands_default_off(monkeypatch, capsys, command):
     assert json.loads(capsys.readouterr().out)["ok"]
 
 
-@pytest.mark.parametrize("command", ["new", "context", "validate", "probe-values", "run-dax"])
+@pytest.mark.parametrize(
+    "command",
+    ["init", "new", "context", "validate", "probe-values", "run-dax", "refresh", "diff-inventory"],
+)
 @pytest.mark.parametrize("mode", ["auto", "on", "off"])
 def test_lightweight_commands_accept_progress_override(monkeypatch, command, mode):
     seen = invoke(monkeypatch, command, ["--progress", mode])
@@ -68,8 +75,9 @@ def test_reporting_commands_never_open_child_window(monkeypatch, command, extra)
     assert "window" not in seen
 
 
-@pytest.mark.parametrize("command", ["refresh", "diff-inventory"])
-def test_standalone_refresh_and_diff_keep_auto(monkeypatch, command):
-    seen = invoke(monkeypatch, command)
-    assert seen["mode"] == "auto"
-    assert seen["window"] == command
+@pytest.mark.parametrize("extra", [[], ["--progress", "auto"], ["--progress", "off"]])
+def test_refresh_status_suppresses_implicit_window(monkeypatch, extra):
+    seen = invoke(monkeypatch, "refresh", ["--status", *extra])
+    assert seen["args"].status is True
+    assert "mode" not in seen
+    assert "window" not in seen

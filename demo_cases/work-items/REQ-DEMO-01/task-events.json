@@ -1,0 +1,34 @@
+{
+  "events": [
+    {
+      "event": "task_started",
+      "item": "REQ-DEMO-01",
+      "title": "修复日期表关系异常（环境报错示例）",
+      "task_mode": "repair",
+      "complexity": "light",
+      "time": "2026-12-18T17:18:56.256783+08:00"
+    },
+    {
+      "event": "phase_started",
+      "phase": "env",
+      "time": "2026-12-18T17:18:56.256783+08:00"
+    },
+    {
+      "event": "phase_failed",
+      "phase": "env",
+      "time": "2026-12-18T17:19:56.256783+08:00",
+      "reason": "TMDL 写入受阻：SalesAnalytics.pbip 正被 Power BI Desktop 占用",
+      "detail": {
+        "docs": [
+          "日期表规范.md"
+        ]
+      }
+    },
+    {
+      "event": "task_finished",
+      "ok": false,
+      "reason": "环境检查未通过：文件被占用",
+      "time": "2026-12-18T17:19:56.256783+08:00"
+    }
+  ]
+}
