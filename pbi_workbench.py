@@ -73,6 +73,8 @@ MATERIALS = IMAGES | NOT_PARSED_EXTENSIONS | {
     ".txt", ".md", ".csv", ".xlsx", ".docx", ".html", ".htm"
 }
 SKIP = {".git", ".pbi", ".pbi-workspace", "__pycache__"}
+MATERIAL_ALWAYS_SKIP = {"01_设计素材"}
+MATERIAL_RAW_ARCHIVE_DIRS = {"00_原始材料"}
 MAX_BYTES = 30 * 1024 * 1024
 MAX_RECORDS = 3000
 MAX_COMPARISON_ROWS = 400
@@ -349,15 +351,16 @@ def fingerprint(file):
             h.update(chunk)
         return h.hexdigest()
 
-def files(root):
+def files(root, extra_skip=None):
     def raise_error(error):
         raise error
 
+    skip_names = SKIP if not extra_skip else (SKIP | set(extra_skip))
     for directory, dirs, names in os.walk(root, onerror=raise_error):
         base = Path(directory)
         dirs[:] = sorted(
             name for name in dirs
-            if name not in SKIP
+            if name not in skip_names
             and not (base / name).is_symlink()
             and inside(base / name, root)
         )
@@ -366,6 +369,19 @@ def files(root):
             if not name.startswith((".", "~$")) and not file.is_symlink():
                 if file.is_file() and inside(file, root):
                     yield file
+
+def material_files_iter(materials_root):
+    root_has_curated = any(
+        p.is_file()
+        and not p.name.startswith((".", "~$"))
+        and not p.is_symlink()
+        and p.suffix.lower() in (MATERIALS - IMAGES)
+        for p in materials_root.iterdir()
+    ) if materials_root.is_dir() else False
+    extra_skip = set(MATERIAL_ALWAYS_SKIP)
+    if root_has_curated:
+        extra_skip |= MATERIAL_RAW_ARCHIVE_DIRS
+    return files(materials_root, extra_skip=extra_skip)
 
 def config(workspace):
     """v1-compatible alias of the core config loader."""
@@ -1234,7 +1250,7 @@ def refresh(workspace, status_only=False, save_baseline=False, update_baseline=F
     if status_only:
         discovered = {}
         new_files, modified_files, unchanged_files = [], [], []
-        for file in files(materials):
+        for file in material_files_iter(materials):
             relative = file.relative_to(materials).as_posix()
             digest = fingerprint(file)
             discovered[relative] = digest
@@ -1269,7 +1285,7 @@ def refresh(workspace, status_only=False, save_baseline=False, update_baseline=F
     model = inventory(project, cfg["pbip"])
     current = {}
     reused = 0
-    material_files = list(files(materials))
+    material_files = list(material_files_iter(materials))
     for material_index, file in enumerate(material_files, 1):
         relative = file.relative_to(materials).as_posix()
         report_progress(
@@ -4937,7 +4953,7 @@ def _environment_detail(project, materials, pbip, folder, include_preflight=Fals
     project = Path(project).resolve()
     materials = Path(materials).resolve()
     target, target_files = _environment_target_files(project, pbip)
-    docs = sorted({file.name for file in files(materials)})
+    docs = sorted({file.name for file in material_files_iter(materials)})
     state = task_runtime.load_state(folder)
     mode_line = {
         "real": "真实执行模式",
@@ -4971,7 +4987,7 @@ def _environment_detail(project, materials, pbip, folder, include_preflight=Fals
             prev_manifest = read_json(manifest_file)
             discovered = {
                 f.relative_to(materials).as_posix(): fingerprint(f)
-                for f in files(materials)
+                for f in material_files_iter(materials)
             }
             changed = (
                 set(discovered.keys()) != set(prev_manifest.keys())
