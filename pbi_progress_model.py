@@ -10,9 +10,23 @@ import json
 import os
 import queue
 import re
+import shlex
+import subprocess
+import sys
+import threading
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+
+from core.events import (
+    extract_events_from_text,
+    parse_sse_lines,
+    read_event_stream,
+    unwrap_event,
+)
 
 CORE_PHASE_ORDER = ["env", "plan", "model", "check"]
 COMPLEXITY_LEVELS = ("light", "targeted", "complex")
@@ -497,6 +511,9 @@ class CapsuleModel:
         self.task_label = ""
         self.item_id = ""
         self.item_title = ""
+        self.task_id = ""
+        self.event_source = ""
+        self.last_seq = None
         self.plan = None
         self.work_items = []
         self.categories = {}
@@ -584,8 +601,25 @@ class CapsuleModel:
         if event.get("detail"):
             entry["detail"] = merge_detail(entry.get("detail"), event["detail"])
 
+    def apply_many(self, events):
+        """Apply an iterable of raw, enveloped, or gateway events in order."""
+        for ev in events or ():
+            self.apply(ev)
+        return self
+
     def apply(self, event):
-        event = _normalize_plan_phases(event)
+        unwrapped = unwrap_event(event)
+        if unwrapped is None:
+            return
+        event = _normalize_plan_phases(unwrapped)
+        if event.get("task_id"):
+            self.task_id = str(event["task_id"])
+        if event.get("source"):
+            self.event_source = str(event["source"])
+        if event.get("seq") is not None:
+            self.last_seq = event["seq"]
+        if event.get("item") and not self.item_id:
+            self.item_id = str(event["item"])
         kind = event.get("event")
         phase = normalize_phase(event.get("phase"))
         event_time = parse_event_time(event.get("time"))
@@ -595,8 +629,9 @@ class CapsuleModel:
             self.finished = False
             self.ok = None
             self.round = 1
-            self.item_id = event.get("item") or ""
+            self.item_id = event.get("item") or self.item_id or ""
             self.item_title = event.get("title") or ""
+            self.task_id = str(event.get("task_id") or self.task_id or "")
             self.plan = None
             self.work_items = []
             self.categories = {}
@@ -1282,3 +1317,517 @@ def derive_checklist(
         "checklist_total": len(items),
         "active_step": _pick_active_step(items),
     }
+
+
+# ---------------------------------------------------------------------------
+# M5a: Unified Capsule Event Sources (--replay gateway exports & --follow)
+# ---------------------------------------------------------------------------
+
+def load_replay_events(source):
+    """Load normalized events from v1 task-events.json or any M4 gateway export.
+
+    Accepts a file path (``.json``, ``.jsonl``, ``.ndjson``, ``.sse``), or an
+    already-parsed ``dict``/``list`` (including ``gateway events`` JSON,
+    JSON-RPC 2.0 ``task.events`` responses, enveloped event lists, and SSE
+    captures).
+    """
+    return read_event_stream(source)
+
+
+def parse_follow_source(source, *, workspace=None, item=None):
+    """Classify a ``--follow <source>`` descriptor into a canonical spec dict."""
+    if source is None:
+        raise ValueError("follow source is required")
+    raw = str(source).strip()
+    if not raw:
+        raise ValueError("follow source is empty")
+
+    if raw in ("-", "stdio"):
+        return {"kind": "stdio", "source": raw, "workspace": workspace, "item": item}
+    if raw.startswith("stdio:"):
+        cmd_text = raw[len("stdio:"):].strip()
+        if not cmd_text:
+            return {"kind": "stdio", "source": raw, "workspace": workspace, "item": item}
+        return {
+            "kind": "stdio_cmd",
+            "source": raw,
+            "command": shlex.split(cmd_text),
+            "workspace": workspace,
+            "item": item,
+        }
+
+    parsed = urllib.parse.urlparse(raw)
+    if parsed.scheme in ("http", "https"):
+        query = urllib.parse.parse_qs(parsed.query)
+        ws = (query.get("workspace") or [None])[0] or (str(workspace) if workspace else None)
+        path_parts = [urllib.parse.unquote(p) for p in parsed.path.strip("/").split("/") if p]
+        base = f"{parsed.scheme}://{parsed.netloc}"
+        # Direct task events URL: /v1/tasks/<item>/events
+        if (
+            len(path_parts) >= 4
+            and path_parts[0] == "v1"
+            and path_parts[1] == "tasks"
+            and path_parts[3] == "events"
+        ):
+            target_item = path_parts[2] or item
+            return {
+                "kind": "http_sse",
+                "source": raw,
+                "base_url": base,
+                "events_url": raw,
+                "workspace": ws,
+                "item": target_item,
+            }
+        # Base gateway URL with explicit item -> follow single task SSE/events
+        if item:
+            params = {}
+            if ws:
+                params["workspace"] = ws
+            qs = urllib.parse.urlencode(params)
+            ev_url = f"{base}/v1/tasks/{urllib.parse.quote(str(item))}/events"
+            if qs:
+                ev_url = f"{ev_url}?{qs}"
+            return {
+                "kind": "http_sse",
+                "source": raw,
+                "base_url": base,
+                "events_url": ev_url,
+                "workspace": ws,
+                "item": str(item),
+            }
+        # Base gateway URL without item -> multi-task hub follow
+        return {
+            "kind": "http_hub",
+            "source": raw,
+            "base_url": base,
+            "workspace": ws,
+            "item": None,
+        }
+
+    if parsed.scheme == "file":
+        local_path = Path(urllib.parse.unquote(parsed.path))
+    else:
+        local_path = Path(raw)
+
+    if local_path.is_dir() or (
+        not local_path.suffix and (local_path / "work-items").is_dir()
+    ):
+        return {
+            "kind": "workspace",
+            "source": raw,
+            "path": local_path,
+            "workspace": str(local_path),
+            "item": item,
+        }
+    return {
+        "kind": "file",
+        "source": raw,
+        "path": local_path,
+        "workspace": str(workspace) if workspace else None,
+        "item": item,
+    }
+
+
+def _with_query_params(url, updates):
+    parsed = urllib.parse.urlparse(url)
+    params = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+    flat = {k: v[-1] for k, v in params.items() if v}
+    for k, v in updates.items():
+        if v is None:
+            flat.pop(k, None)
+        else:
+            flat[k] = str(v)
+    new_query = urllib.parse.urlencode(flat)
+    return urllib.parse.urlunparse(parsed._replace(query=new_query))
+
+
+class GatewayEventFollower:
+    """UI-free live event consumer for M4 Agent Gateway (HTTP/SSE, stdio, file, workspace).
+
+    Supports both deterministic synchronous ``poll_once()`` calls (for QTimer
+    loops and unit tests) and background ``start()`` / ``stop()`` streaming.
+    """
+
+    def __init__(
+        self,
+        source,
+        *,
+        workspace=None,
+        item=None,
+        on_event=None,
+        poll_interval=0.25,
+        timeout=10.0,
+        use_sse=True,
+        stdin_stream=None,
+    ):
+        self.spec = parse_follow_source(source, workspace=workspace, item=item)
+        self.on_event = on_event
+        self.poll_interval = max(0.05, float(poll_interval))
+        self.timeout = float(timeout)
+        self.use_sse = bool(use_sse)
+        self._stdin_stream = stdin_stream
+
+        self.events = queue.Queue()
+        self.discovered_tasks = {}  # item -> summary dict from /v1/tasks
+        self._cursor = 0
+        self._cursors = {}  # item -> next_seq
+        self._file_offset = 0
+        self._stop = threading.Event()
+        self._thread = None
+        self._proc = None
+        self._done = False
+        self.last_error = None
+
+    @property
+    def kind(self):
+        return self.spec["kind"]
+
+    @property
+    def finished(self):
+        return self._done
+
+    def _emit(self, ev, *, default_item=None, default_workspace=None, default_task_id=None):
+        norm = unwrap_event(ev)
+        if norm is None:
+            return None
+        if default_item and not norm.get("item"):
+            norm["item"] = default_item
+        if default_workspace and not norm.get("workspace"):
+            norm["workspace"] = default_workspace
+        if default_task_id and not norm.get("task_id"):
+            norm["task_id"] = default_task_id
+        self.events.put(norm)
+        if self.on_event is not None:
+            try:
+                self.on_event(norm)
+            except Exception:
+                pass
+        return norm
+
+    def _http_get_json(self, url):
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
+    def _poll_http_sse_once(self):
+        url = _with_query_params(
+            self.spec["events_url"],
+            {"since": self._cursor, "stream": "0"},
+        )
+        data = self._http_get_json(url)
+        if not isinstance(data, dict) or not data.get("ok"):
+            return []
+        raw_events = data.get("events") or []
+        next_seq = data.get("next_seq")
+        if isinstance(next_seq, int) and next_seq >= self._cursor:
+            self._cursor = next_seq
+        else:
+            self._cursor += len(raw_events)
+        emitted = []
+        for raw in raw_events:
+            norm = self._emit(
+                raw,
+                default_item=data.get("item") or self.spec.get("item"),
+                default_workspace=self.spec.get("workspace"),
+                default_task_id=data.get("task_id"),
+            )
+            if norm is not None:
+                emitted.append(norm)
+        return emitted
+
+    def _poll_http_hub_once(self):
+        base = self.spec["base_url"]
+        ws = self.spec.get("workspace")
+        if not ws:
+            return []
+        qs = urllib.parse.urlencode({"workspace": ws})
+        listing = self._http_get_json(f"{base}/v1/tasks?{qs}")
+        if not isinstance(listing, dict) or not listing.get("ok"):
+            return []
+        emitted = []
+        for task_info in listing.get("tasks") or []:
+            item_id = task_info.get("item")
+            if not item_id:
+                continue
+            self.discovered_tasks[item_id] = task_info
+            since = self._cursors.get(item_id, 0)
+            ev_url = (
+                f"{base}/v1/tasks/{urllib.parse.quote(str(item_id))}/events"
+                f"?{urllib.parse.urlencode({'workspace': ws, 'since': since, 'stream': '0'})}"
+            )
+            data = self._http_get_json(ev_url)
+            if not isinstance(data, dict) or not data.get("ok"):
+                continue
+            raw_events = data.get("events") or []
+            next_seq = data.get("next_seq")
+            if isinstance(next_seq, int) and next_seq >= since:
+                self._cursors[item_id] = next_seq
+            else:
+                self._cursors[item_id] = since + len(raw_events)
+            for raw in raw_events:
+                norm = self._emit(
+                    raw,
+                    default_item=item_id,
+                    default_workspace=ws,
+                    default_task_id=data.get("task_id") or task_info.get("task_id"),
+                )
+                if norm is not None:
+                    emitted.append(norm)
+        return emitted
+
+    def _poll_file_once(self):
+        target = self.spec["path"]
+        if not target.is_file():
+            return []
+        if target.suffix.lower() == ".json":
+            all_events = read_event_stream(target)
+            if len(all_events) < self._cursor:
+                self._cursor = 0
+            new_events = all_events[self._cursor:]
+            self._cursor = len(all_events)
+            emitted = []
+            for raw in new_events:
+                norm = self._emit(
+                    raw,
+                    default_item=self.spec.get("item"),
+                    default_workspace=self.spec.get("workspace"),
+                )
+                if norm is not None:
+                    emitted.append(norm)
+            return emitted
+
+        with target.open("rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() < self._file_offset:
+                self._file_offset = 0
+            fh.seek(self._file_offset)
+            chunk = fh.read()
+        end = chunk.rfind(b"\n") + 1
+        if not end:
+            return []
+        self._file_offset += end
+        text = chunk[:end].decode("utf-8-sig", errors="replace")
+        emitted = []
+        for raw in extract_events_from_text(text):
+            norm = self._emit(
+                raw,
+                default_item=self.spec.get("item"),
+                default_workspace=self.spec.get("workspace"),
+            )
+            if norm is not None:
+                emitted.append(norm)
+        return emitted
+
+    def _poll_workspace_once(self):
+        ws_path = self.spec["path"]
+        wi_root = ws_path / "work-items"
+        if not wi_root.is_dir():
+            return []
+        target_item = self.spec.get("item")
+        item_dirs = [wi_root / target_item] if target_item else sorted(
+            p for p in wi_root.iterdir() if p.is_dir()
+        )
+        emitted = []
+        for item_dir in item_dirs:
+            ev_file = item_dir / "task-events.json"
+            if not ev_file.is_file():
+                continue
+            item_id = item_dir.name
+            all_events = read_event_stream(ev_file)
+            since = self._cursors.get(item_id, 0)
+            if len(all_events) < since:
+                since = 0
+            new_events = all_events[since:]
+            self._cursors[item_id] = len(all_events)
+            for raw in new_events:
+                norm = self._emit(
+                    raw,
+                    default_item=item_id,
+                    default_workspace=str(ws_path),
+                )
+                if norm is not None:
+                    emitted.append(norm)
+        return emitted
+
+    def _poll_stdio_stream(self, stream):
+        emitted = []
+        sse_buf = []
+        for line in stream:
+            if self._stop.is_set():
+                break
+            if line.startswith(("id:", "event:", "data:", ":")) or (sse_buf and not line.strip()):
+                sse_buf.append(line)
+                if not line.strip():
+                    for raw in parse_sse_lines(sse_buf):
+                        norm = self._emit(
+                            raw,
+                            default_item=self.spec.get("item"),
+                            default_workspace=self.spec.get("workspace"),
+                        )
+                        if norm is not None:
+                            emitted.append(norm)
+                    sse_buf = []
+                continue
+            chunk = line.strip()
+            if not chunk:
+                continue
+            for raw in extract_events_from_text(chunk):
+                norm = self._emit(
+                    raw,
+                    default_item=self.spec.get("item"),
+                    default_workspace=self.spec.get("workspace"),
+                )
+                if norm is not None:
+                    emitted.append(norm)
+        if sse_buf:
+            for raw in parse_sse_lines(sse_buf):
+                norm = self._emit(
+                    raw,
+                    default_item=self.spec.get("item"),
+                    default_workspace=self.spec.get("workspace"),
+                )
+                if norm is not None:
+                    emitted.append(norm)
+        self._done = True
+        return emitted
+
+    def poll_once(self):
+        """Synchronously pull newly available events from the configured source."""
+        kind = self.kind
+        try:
+            if kind == "http_sse":
+                return self._poll_http_sse_once()
+            if kind == "http_hub":
+                return self._poll_http_hub_once()
+            if kind == "file":
+                return self._poll_file_once()
+            if kind == "workspace":
+                return self._poll_workspace_once()
+            if kind == "stdio":
+                stream = self._stdin_stream if self._stdin_stream is not None else sys.stdin
+                return self._poll_stdio_stream(stream)
+            if kind == "stdio_cmd":
+                if self._proc is None:
+                    self._proc = subprocess.Popen(
+                        self.spec["command"],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                    )
+                return self._poll_stdio_stream(self._proc.stdout)
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            self.last_error = str(exc)
+        return []
+
+    def _run_http_sse_stream(self):
+        url = _with_query_params(
+            self.spec["events_url"],
+            {"since": self._cursor, "stream": "1"},
+        )
+        req = urllib.request.Request(url, headers={"Accept": "text/event-stream"}, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                frame_lines = []
+                for raw_bytes in resp:
+                    if self._stop.is_set():
+                        break
+                    line = raw_bytes.decode("utf-8", errors="replace")
+                    frame_lines.append(line)
+                    if not line.strip():
+                        for ev in parse_sse_lines(frame_lines):
+                            norm = self._emit(
+                                ev,
+                                default_item=self.spec.get("item"),
+                                default_workspace=self.spec.get("workspace"),
+                            )
+                            if norm is not None:
+                                seq = norm.get("seq")
+                                if isinstance(seq, int):
+                                    self._cursor = max(self._cursor, seq + 1)
+                                else:
+                                    self._cursor += 1
+                                if norm.get("event") == "task_finished":
+                                    self._done = True
+                        frame_lines = []
+                if frame_lines:
+                    for ev in parse_sse_lines(frame_lines):
+                        self._emit(
+                            ev,
+                            default_item=self.spec.get("item"),
+                            default_workspace=self.spec.get("workspace"),
+                        )
+        except (OSError, ValueError, urllib.error.URLError) as exc:
+            self.last_error = str(exc)
+        finally:
+            self._done = True
+
+    def _worker(self):
+        if self.kind == "http_sse" and self.use_sse:
+            self._run_http_sse_stream()
+            return
+        if self.kind in ("stdio", "stdio_cmd"):
+            self.poll_once()
+            return
+        while not self._stop.is_set():
+            self.poll_once()
+            self._stop.wait(self.poll_interval)
+
+    def start(self):
+        """Start background event streaming thread."""
+        if self._thread is not None and self._thread.is_alive():
+            return self
+        self._stop.clear()
+        self._done = False
+        self._thread = threading.Thread(
+            target=self._worker,
+            daemon=True,
+            name="pbiwb-capsule-follow",
+        )
+        self._thread.start()
+        return self
+
+    def stop(self, timeout=2.0):
+        """Stop background follower and release any child process cleanly."""
+        self._stop.set()
+        if self._proc is not None:
+            try:
+                if self._proc.poll() is None:
+                    self._proc.terminate()
+            except OSError:
+                pass
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+    def drain(self):
+        """Non-blocking drain of all currently queued events."""
+        drained = []
+        while True:
+            try:
+                drained.append(self.events.get_nowait())
+            except queue.Empty:
+                break
+        return drained
+
+    def follow_into_model(self, model, *, timeout=5.0):
+        """Stream events from this source into ``model`` until completion or timeout."""
+        self.start()
+        deadline = time.monotonic() + float(timeout)
+        count = 0
+        try:
+            while time.monotonic() < deadline:
+                for ev in self.drain():
+                    model.apply(ev)
+                    count += 1
+                if self._done and self.events.empty():
+                    break
+                if model.finished and self.events.empty():
+                    break
+                time.sleep(0.02)
+            for ev in self.drain():
+                model.apply(ev)
+                count += 1
+        finally:
+            self.stop()
+        return count
+

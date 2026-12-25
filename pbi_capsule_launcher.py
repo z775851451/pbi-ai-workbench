@@ -8,12 +8,12 @@ import sys
 from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox
 
 from pbi_capsule_qt import CapsuleWindow
-from pbi_progress_model import CapsuleModel
+from pbi_progress_model import CapsuleModel, load_replay_events
 
 
 def main():
     parser = argparse.ArgumentParser(description="打开已保存的 Workbench 胶囊记录。")
-    parser.add_argument("--replay", type=Path, help="task-events.json 文件路径")
+    parser.add_argument("--replay", type=Path, help="task-events.json 或 gateway 导出的事件文件路径")
     args = parser.parse_args()
 
     app = QApplication(sys.argv[:1])
@@ -31,26 +31,21 @@ def main():
             None,
             "打开 Workbench 胶囊记录",
             str(start_dir),
-            "任务事件文件 (task-events.json);;JSON 文件 (*.json);;所有文件 (*.*)",
+            "任务事件文件 (task-events.json *.jsonl *.ndjson *.sse);;JSON 文件 (*.json);;所有文件 (*.*)",
         )
         if not events_path:
             return 0
 
     try:
-        with open(events_path, encoding="utf-8-sig") as stream:
-            data = json.load(stream)
-        if not isinstance(data, dict) or not isinstance(data.get("events"), list):
-            raise ValueError("文件格式无效：找不到 events 数组。")
-        events = data["events"]
-        if not all(isinstance(event, dict) for event in events):
-            raise ValueError("文件格式无效：events 必须只包含对象。")
+        events = load_replay_events(Path(events_path))
+        if not events:
+            raise ValueError("文件格式无效：未解析到任何有效事件。")
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
         QMessageBox.critical(None, "无法打开胶囊记录", str(exc))
         return 1
 
     model = CapsuleModel()
-    for event in events:
-        model.apply(event)
+    model.apply_many(events)
 
     window = CapsuleWindow(
         model,

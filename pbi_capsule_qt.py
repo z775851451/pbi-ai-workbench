@@ -86,6 +86,9 @@ from pbi_progress_model import (
     get_effective_phase_order,
     normalize_checklist_items,
     derive_checklist,
+    GatewayEventFollower,
+    load_replay_events,
+    unwrap_event,
 )
 
 ACTION_LABELS = {"add": "新增", "modify": "修改", "remove": "删除"}
@@ -339,10 +342,9 @@ class TaskSession:
                 phase["status"] = {"fail": "failed"}.get(saved["state"], saved["state"])
 
     def apply_document(self, document):
-        if not isinstance(document, dict):
-            return
-        self.restore_phases(document.get("phases") or {})
-        for event in document.get("events") or []:
+        if isinstance(document, dict) and document.get("phases"):
+            self.restore_phases(document.get("phases") or {})
+        for event in load_replay_events(document):
             self.apply_event(event)
 
     def _ensure_phase(self, phase, *, title: str = "", after: str = ""):
@@ -683,6 +685,9 @@ class TaskSession:
         return written
 
     def apply_event(self, ev: dict, *, _nested: bool = False):
+        ev = unwrap_event(ev)
+        if ev is None:
+            return
         ts = _parse_iso_ts(ev.get("time"))
         if ts is not None:
             if self.started_at is None:
@@ -958,6 +963,13 @@ class TaskSession:
                 if kind in ("step_started", "step_done") and self.status == "failed" and not self.has_failed_phase():
                     self.status = "running"
             self._refresh_workspace_meta()
+        elif kind == "evidence_collected":
+            self.evidence = ev.get("evidence")
+        elif kind == "gate_passed":
+            self.gate = ev.get("gate")
+        elif kind == "gate_failed":
+            self.gate = ev.get("gate")
+            self.current_text = str(ev.get("reason") or "证据门禁校验未通过")
         elif kind == "task_finished":
             self.plan_confirmation_requested = False
             self._refresh_workspace_meta()
@@ -3380,6 +3392,7 @@ class WorkbenchHubWindow(QWidget):
 
         self.sessions: dict[str, TaskSession] = {}
         self.session_order: list[str] = []
+        self.followers: list[GatewayEventFollower] = []
         self.ui_state = _read_json(HUB_STATE_FILE, {"archived": {}, "hidden": [], "theme": "light", "edge_dock": "none"})
         self.theme = self.ui_state.get("theme") if self.ui_state.get("theme") in ("light", "dark") else "light"
         dock_val = edge_dock if edge_dock in ("none", "left", "right") else self.ui_state.get("edge_dock", "none")
@@ -3390,7 +3403,7 @@ class WorkbenchHubWindow(QWidget):
         self._init_web_ui()
         self._scan_all_known_workspaces()
         has_task_payload = any(
-            initial_payload.get(k) for k in ("workspace", "item", "spool", "replay", "command")
+            initial_payload.get(k) for k in ("workspace", "item", "spool", "replay", "follow", "command")
         )
         if not standby and has_task_payload:
             self.register_task(initial_payload)
@@ -3777,11 +3790,47 @@ class WorkbenchHubWindow(QWidget):
         ]
         return recent[:1]
 
+    def _apply_followed_event(self, ev: dict) -> bool:
+        ev = unwrap_event(ev)
+        if ev is None:
+            return False
+        workspace = str(ev.get("workspace") or "")
+        item_id = str(ev.get("item") or ev.get("task_id") or "TASK")
+        key = f"{Path(workspace).name if workspace else 'gateway'}::{item_id}"
+        sess = self.sessions.get(key)
+        if sess is None:
+            sess = TaskSession(key, item_id, workspace=workspace)
+            self.sessions[key] = sess
+            self.session_order.insert(0, key)
+            self.expanded_tasks[key] = True
+        sess.apply_event(ev)
+        return True
+
+    def _drain_followers(self) -> bool:
+        changed = False
+        for follower in list(self.followers):
+            for ev in follower.drain():
+                if self._apply_followed_event(ev):
+                    changed = True
+        return changed
+
     def register_task(self, payload: dict):
         workspace = payload.get("workspace") or ""
         item_id = payload.get("item") or payload.get("command") or "TASK"
         spool = payload.get("spool") or ""
         replay = payload.get("replay") or ""
+        follow = payload.get("follow") or ""
+        if follow:
+            follower = GatewayEventFollower(
+                follow,
+                workspace=workspace or None,
+                item=payload.get("item") or None,
+            )
+            self.followers.append(follower)
+            follower.start()
+            self._drain_followers()
+            self._push_state_to_web()
+            return
         if replay and not spool:
             spool = replay
         if not workspace and replay:
@@ -3798,8 +3847,12 @@ class WorkbenchHubWindow(QWidget):
             sess = TaskSession(key, item_id, workspace=workspace, spool=spool)
             if replay and Path(replay).is_file():
                 sess.is_replay = True
-                data = _read_json(Path(replay), {})
-                sess.apply_document(data)
+                replay_path = Path(replay)
+                data = _read_json(replay_path, None)
+                if isinstance(data, dict) and data.get("phases"):
+                    sess.restore_phases(data.get("phases") or {})
+                for ev in load_replay_events(replay_path):
+                    sess.apply_event(ev)
                 sess._sync_timer(sess.last_event_ts)
                 if sess.workspace:
                     key = f"{Path(sess.workspace).name}::{sess.item_id}"
@@ -3910,7 +3963,7 @@ class WorkbenchHubWindow(QWidget):
             self.session_order.append(key)
 
     def _on_poll(self):
-        dirty = False
+        dirty = self._drain_followers()
         for key in list(self.session_order):
             sess = self.sessions[key]
             if sess.poll_events() or sess.pending_receipts:
@@ -4315,6 +4368,11 @@ class WorkbenchHubWindow(QWidget):
         if event.key() == Qt.Key.Key_Escape:
             self.hide()
 
+    def closeEvent(self, event):
+        for follower in list(getattr(self, "followers", [])):
+            follower.stop()
+        super().closeEvent(event)
+
 def _try_forward_to_running_hub(payload: dict) -> bool:
     if QApplication.instance() is None:
         raise RuntimeError("QApplication must exist before connecting to the hub.")
@@ -4362,6 +4420,7 @@ def main():
     parser.add_argument("--item", default="")
     parser.add_argument("--spool", default="")
     parser.add_argument("--replay", default="")
+    parser.add_argument("--follow", default="", help="Follow an M4 Agent Gateway event source (HTTP/SSE, stdio, file, workspace).")
     parser.add_argument("--ready-file", default="")
     parser.add_argument("--ready-token", default="")
     parser.add_argument("--standby", action="store_true")
@@ -4378,6 +4437,7 @@ def main():
         "item": args.item,
         "spool": args.spool,
         "replay": args.replay,
+        "follow": args.follow,
         "ready_file": args.ready_file,
         "ready_token": args.ready_token,
     }

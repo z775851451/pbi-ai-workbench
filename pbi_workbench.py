@@ -3661,6 +3661,54 @@ def launch_capsule_replay(events_path):
             log.close()
 
 
+def launch_capsule_follow(source, workspace=None, item=None):
+    """Start a detached capsule following a live M4 Agent Gateway event source."""
+    if os.environ.get("PBI_WORKBENCH_NO_UI") == "1":
+        return False
+    helper, transport = _capsule_renderer()
+    if helper is None:
+        return False
+    extra = ["--follow", str(source)]
+    if transport in {"spool", "spool-qt"}:
+        is_qt = Path(helper).name == "pbi_capsule_qt.py"
+        argv = _capsule_argv("follow", workspace, item, extra, helper=helper)
+        if argv is None:
+            return False
+        if sys.platform == "win32" and is_qt:
+            argv[0] = str(_capsule_qt_runtime())
+        log = _capsule_log("follow")
+        creationflags = 0
+        if sys.platform == "win32":
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | \
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        try:
+            subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=log, creationflags=creationflags, close_fds=True)
+            return True
+        except OSError:
+            return False
+        finally:
+            if log is not subprocess.DEVNULL:
+                log.close()
+    if AppKit is None or not macos_display_session_ready():
+        return False
+    argv = _capsule_argv("follow", workspace, item, extra)
+    if argv is None:
+        return False
+    log = _capsule_log("follow")
+    try:
+        subprocess.Popen(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=log, start_new_session=True)
+        return True
+    except OSError:
+        return False
+    finally:
+        if log is not subprocess.DEVNULL:
+            log.close()
+
+
 def _capsule_session_finished(folder):
     live = folder / "capsule-live.jsonl"
     if not live.is_file():
@@ -4149,16 +4197,17 @@ def _capsule_live_command(args):
         payloads.append({"event": "task_finished", "ok": True})
         return _append_capsule_events(args.workspace, args.item, payloads)
     elif getattr(args, "event_file", None):
-        source_payload = read_json(args.event_file)
-        events = source_payload if isinstance(source_payload, list) else [source_payload]
+        from core.events import read_event_stream as _core_read_event_stream
+        events = _core_read_event_stream(args.event_file)
         allowed = {"goal_planned", "work_item_planned", "category_planned", "step_planned",
                    "phase_started", "phase_done", "phase_failed", "phase_manual",
                    "phase_progress", "step_started", "step_done", "step_failed",
                    "step_manual", "task_finished", "task_paused", "task_stopped",
                    "task_mode_changed", "task_complexity_changed",
-                   "task_resumed", "task_ready", "checklist_updated", "focus_updated"}
-        if any(not isinstance(event, dict) or event.get("event") not in allowed
-               for event in events):
+                   "task_resumed", "task_ready", "checklist_updated", "focus_updated",
+                   "evidence_collected", "gate_passed", "gate_failed"}
+        if not events or any(not isinstance(event, dict) or event.get("event") not in allowed
+                             for event in events):
             return {"ok": False, "reason": "invalid_live_event"}
         return _append_capsule_events(args.workspace, args.item, events)
     else:
@@ -4181,6 +4230,12 @@ def _capsule_command(args):
     if args.replay:
         target = path(args.replay)
         return {"ok": launch_capsule_replay(target), "replay": str(target)}
+    if getattr(args, "follow", None):
+        source = str(args.follow)
+        return {
+            "ok": launch_capsule_follow(source, workspace=args.workspace, item=args.item),
+            "follow": source,
+        }
     if not args.phase:
         return {"ok": False, "reason": "phase_required"}
     matches = []
@@ -6066,7 +6121,9 @@ def main():
     capsule_cmd.add_argument("--event-file", type=path,
                              help="Append actual execution events to the live task capsule.")
     capsule_cmd.add_argument("--replay", type=path,
-                             help="Open a saved task-events.json in a new capsule.")
+                             help="Open a saved task-events.json or gateway export in a new capsule.")
+    capsule_cmd.add_argument("--follow", default=None,
+                             help="Follow a live M4 Agent Gateway event source (HTTP/SSE URL, stdio, JSONL/JSON file, or workspace).")
     capsule_cmd.add_argument(
         "--step", action="append",
         help="Update a planned step in a live task capsule; may be repeated to batch steps.",
