@@ -14,18 +14,27 @@ def event(kind, **fields):
 
 
 def test_shared_phase_names_and_kind_labels():
-    assert pm.CORE_PHASE_ORDER == ["env", "refresh", "plan", "model", "check"]
+    assert pm.CORE_PHASE_ORDER == ["env", "plan", "model", "check"]
     assert pm.PHASE_ORDER == pm.CORE_PHASE_ORDER
     assert pm.PHASE_ORDER is not pm.CORE_PHASE_ORDER
     assert pm.OPTIONAL_PHASE_ORDER == {
-        "spec": ("after", "env"), "report": ("after", "model"),
-        "visual": ("after", "check")}
+        "spec": ("after", "env"),
+        "refresh": ("after", "env"),
+        "plan": ("after", "env"),
+        "report": ("after", "model"),
+        "visual": ("after", "check"),
+        "output": ("after", "visual"),
+    }
     assert pm.PHASE_TITLES == {
-        "env": "环境检查", "spec": "口径确认与契约",
-        "refresh": "索引与字段摸底", "plan": "方案确认",
-        "model": "模型修改与质检",
-        "report": "报表视觉施工", "check": "对数与断链核验",
-        "visual": "渲染核验与签收",
+        "env": "env",
+        "spec": "spec",
+        "refresh": "refresh",
+        "plan": "plan",
+        "model": "model",
+        "report": "report",
+        "check": "check",
+        "visual": "visual",
+        "output": "output",
     }
     assert pm.PHASE_ALIASES == {
         "init": "env", "mcp": "model", "bpa": "model"}
@@ -36,11 +45,11 @@ def test_shared_phase_names_and_kind_labels():
     assert pm.normalize_phase("custom") == "custom"
     assert pm.normalize_phase(None) is None
     assert pm.KIND_LABELS == {
-        "measure": "度量", "column": "列", "calculation_group": "计算组",
-        "relationship": "关系", "table": "表", "partition": "分区/PQ",
-        "role": "RLS", "parameter": "参数", "hierarchy": "层次结构",
-        "page": "页面", "visual": "视觉对象", "filter": "筛选器",
-        "bookmark": "书签",
+        "measure": "measure", "column": "column", "calculation_group": "calculation_group",
+        "relationship": "relationship", "table": "table", "partition": "partition",
+        "role": "role", "parameter": "parameter", "hierarchy": "hierarchy",
+        "page": "page", "visual": "visual", "filter": "filter",
+        "bookmark": "bookmark",
     }
     assert pm.mcp_children is pm.model_children
 
@@ -100,13 +109,15 @@ def test_normalize_phases_handles_mixed_representations_and_entry_lists():
 
 
 def test_effective_phase_order_only_inserts_present_optional_phases():
-    core = ["env", "refresh", "plan", "model", "check"]
+    core = ["env", "plan", "model", "check"]
     assert pm.get_effective_phase_order({}) == core
     assert pm.get_effective_phase_order(["mcp", "model"]) == core
     assert pm.get_effective_phase_order({"report", "spec", "mcp"}) == [
-        "env", "spec", "refresh", "plan", "model", "report", "check"]
+        "env", "spec", "plan", "model", "report", "check"]
+    assert pm.get_effective_phase_order({"refresh", "spec", "report"}) == [
+        "env", "refresh", "spec", "plan", "model", "report", "check"]
     assert pm.get_effective_phase_order({"report": {"state": "pending"}}) == [
-        "env", "refresh", "plan", "model", "report", "check"]
+        "env", "plan", "model", "report", "check"]
     assert pm.get_effective_phase_order({"visual"}) == core + ["visual"]
     assert pm.get_effective_phase_order(["custom-b", "custom-a", "custom-b"]) == (
         core + ["custom-b", "custom-a"])
@@ -194,17 +205,17 @@ def test_optional_phases_sort_dynamically_and_absent_phases_stay_hidden():
     for phase in reversed(pm.CORE_PHASE_ORDER):
         model.apply(event("phase_planned", phase=phase))
     assert model.phase_order == pm.CORE_PHASE_ORDER
-    assert len(model.rows()) == 5
+    assert len(model.rows()) == 4
     model.apply(event("work_item_planned", work_item={
         "id": "REPORT-1", "phase": "report", "steps": [{"id": "V1"}]}))
     model.apply(event("phase_planned", phase="spec"))
     model.apply(event("phase_planned", phase="custom"))
     expected = [
-        "env", "spec", "refresh", "plan", "model", "report", "check",
+        "env", "spec", "plan", "model", "report", "check",
         "custom",
     ]
     assert model.phase_order == expected
-    assert model.total_phases() == 8
+    assert model.total_phases() == 7
     assert [row["id"] for row in model.rows() if row["level"] == 0] == [
         "phase:" + phase for phase in expected]
     assert model.phases["report"]["state"] == "pending"

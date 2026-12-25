@@ -68,6 +68,11 @@ def normalize(text: str, paths=()) -> str:
     for value in sorted(candidates, key=len, reverse=True):
         if value:
             text = text.replace(value, "<PATH>")
+    repo_candidates = {str(REPO_ROOT), str(REPO_ROOT.resolve())}
+    for value in sorted(repo_candidates, key=len, reverse=True):
+        if value:
+            text = text.replace(value.replace("\\", "\\\\"), "<REPO>")
+            text = text.replace(value, "<REPO>")
     text = TIMESTAMP_RE.sub("<TS>", text)
     text = RUN_ID_RE.sub("RUN-<ID>", text)
     text = ELAPSED_RE.sub('"elapsed_seconds": <ELAPSED>', text)

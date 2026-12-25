@@ -46,6 +46,10 @@ def test_hub_command_respects_no_ui_and_forwards_standby_ready(monkeypatch):
     assert res == {"ok": False, "reason": "ui_disabled"}
 
     monkeypatch.delenv("PBI_WORKBENCH_NO_UI", raising=False)
+    monkeypatch.setattr(pbi.sys, "platform", "linux")
+    assert pbi._hub_command(SimpleNamespace(wait_ready=1.0)) == {"ok": False, "reason": "windows_only"}
+
+    monkeypatch.setattr(pbi.sys, "platform", "win32")
     monkeypatch.setattr(pbi, "_capsule_renderer", lambda: (pbi.Path("pbi_capsule_qt.py"), "spool-qt"))
 
     class FakeProc:

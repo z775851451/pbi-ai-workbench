@@ -4410,10 +4410,12 @@ def _discover_task_outputs(workspace: Path, folder: Path, *, started_ts: float |
                         continue
                     try:
                         st = fp.stat()
-                        mtime = max(st.st_mtime, st.st_ctime)
                     except OSError:
                         continue
-                    if win_start <= mtime <= win_end:
+                    in_window = (win_start <= st.st_mtime <= win_end) or (
+                        os.name == "nt" and win_start <= st.st_ctime <= win_end
+                    )
+                    if in_window:
                         _add_file(fp, rel_path=fp.relative_to(proj_dir).as_posix(), source="项目文档")
 
     results.sort(key=lambda item: (0 if item["source"] == "项目文档" else 1, item["name"].lower()))
@@ -5297,7 +5299,11 @@ def _emit_plan(folder):
     plan = _load_plan(folder)
     if not plan:
         return
-    spec = read_json(Path(folder) / "spec.json")
+    spec_path = Path(folder) / "spec.json"
+    try:
+        spec = read_json(spec_path) if spec_path.is_file() else {}
+    except (OSError, ValueError):
+        spec = {}
     plan_status = spec.get("status", "draft") if isinstance(spec, dict) else "draft"
     decisions = plan.get("decisions") or {}
     pending = decisions.get("pending") if isinstance(decisions, dict) else []

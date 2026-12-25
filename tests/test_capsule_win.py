@@ -16,10 +16,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_windows_renderer_has_no_pyobjc_import():
-    source = (REPO_ROOT / "pbi_capsule_win.py").read_text(encoding="utf-8")
+    source = (REPO_ROOT / "pbi_capsule_qt.py").read_text(encoding="utf-8")
     assert "AppKit" not in source
     assert "Foundation" not in source
-    assert "import tkinter" in source
+    assert "PySide6" in source
 
 
 def test_capsule_renderer_dispatch(monkeypatch):
@@ -32,7 +32,7 @@ def test_capsule_renderer_dispatch(monkeypatch):
     assert transport == "spool-qt"
     monkeypatch.setattr(pbi.sys, "platform", "darwin")
     helper, transport = pbi._capsule_renderer()
-    assert helper.name == "pbi_capsule.py"
+    assert helper is None
     assert transport == "pipe"
 
 
@@ -67,8 +67,10 @@ def test_windows_spool_process_dispatch(monkeypatch, tmp_path):
     monkeypatch.setattr(pbi.subprocess, "Popen", FakePopen)
     monkeypatch.setattr(pbi, "_capsule_spool_path",
                         lambda cid: tmp_path / (cid + ".jsonl"))
+    monkeypatch.setattr(pbi, "_wait_capsule_ready",
+                        lambda *a, **kw: {"ok": True, "visible": True})
     proc = pbi._start_capsule_spool(
-        REPO_ROOT / "pbi_capsule_win.py", "run", tmp_path, "REC-001")
+        REPO_ROOT / "pbi_capsule_qt.py", "run", tmp_path, "REC-001")
     assert isinstance(proc, pbi.CapsuleProcess)
     assert proc.writer is not None
     assert "--spool" in calls["argv"]
@@ -152,64 +154,38 @@ def test_resolve_progress_mode_allows_windows(monkeypatch):
 
 
 def test_phase_click_toggles_bare_phase():
-    """Phase rows are stored as bare names in CapsuleModel.expanded."""
-    import pbi_capsule_win as cw
+    """Phase rows are stored as canonical bare names in CapsuleModel.expanded."""
+    import pbi_progress_model as pm
 
-    model = cw.CapsuleModel()
-    # Avoid constructing a real Tk window (headless CI).
-    window = object.__new__(cw.CapsuleWindow)
-    window.model = model
-    window.rebuild = lambda: None
-
-    class FakeLabel:
-        _row_id = "phase:model"
-        _row_level = 0
-        _expandable = True
-
-    window._on_row_click(type("Event", (), {"widget": FakeLabel()})())
+    model = pm.CapsuleModel()
+    model.toggle_node("phase:model")
     assert "model" in model.expanded
     assert "mcp" not in model.expanded
     assert "phase:mcp" not in model.expanded
-    window._on_row_click(type("Event", (), {"widget": FakeLabel()})())
+    model.toggle_node("phase:mcp")
     assert "model" not in model.expanded
 
 
-def test_tail_reads_appended_events_and_retries_partial_lines(tmp_path):
-    import threading
-    import pbi_capsule_win as cw
+def test_spool_writer_preserves_existing_events_on_append(tmp_path):
+    import pbi_workbench as pbi
 
     spool = tmp_path / "live.jsonl"
     first = {"event": "task_started", "title": "实时任务"}
     second = {"event": "task_finished", "ok": True}
     spool.write_text(json.dumps(first, ensure_ascii=False) + "\n",
                      encoding="utf-8")
-    model = cw.CapsuleModel()
-    stop = threading.Event()
-    watcher = threading.Thread(target=cw._tail, args=(spool, model, stop))
-    watcher.start()
-    try:
-        assert model.events.get(timeout=3) == first
-        text = json.dumps(second)
-        with spool.open("a", encoding="utf-8") as stream:
-            stream.write(text[:10])
-        # Let the reader encounter an incomplete line before completing it.
-        stop.wait(0.35)
-        assert model.events.empty()
-        with spool.open("a", encoding="utf-8") as stream:
-            stream.write(text[10:] + "\n")
-        assert model.events.get(timeout=3) == second
-        stop.wait(0.2)
-        assert model.events.empty()
-    finally:
-        stop.set()
-        watcher.join(timeout=3)
-    assert not watcher.is_alive()
+    writer = pbi._SpoolWriter(spool, preserve=True)
+    writer.write(json.dumps(second, ensure_ascii=False) + "\n")
+    writer.flush()
+    writer.close()
+    lines = [json.loads(line) for line in spool.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert lines == [first, second]
 
 
-def test_live_task_keeps_five_phases_and_records_real_events(monkeypatch, tmp_path):
+def test_live_task_keeps_core_phases_and_records_real_events(monkeypatch, tmp_path):
     import types
     import pbi_workbench as pbi
-    import pbi_capsule_win as cw
+    import pbi_progress_model as pm
 
     folder = tmp_path / "work-items" / "REQ-999"
     folder.mkdir(parents=True)
@@ -224,11 +200,11 @@ def test_live_task_keeps_five_phases_and_records_real_events(monkeypatch, tmp_pa
     args = types.SimpleNamespace(workspace=tmp_path, item="REQ-999",
                                  live_start=True, event_file=None)
     assert pbi._capsule_live_command(args)["ok"]
-    model = cw.CapsuleModel()
+    model = pm.CapsuleModel()
     for line in spool.read_text(encoding="utf-8").splitlines():
         model.apply(json.loads(line))
-    assert model.total_phases() == 5
-    assert len([r for r in model.rows() if r.get("level") == 0]) == 5
+    assert model.total_phases() == len(pm.CORE_PHASE_ORDER)
+    assert len([r for r in model.rows() if r.get("level") == 0]) == len(pm.CORE_PHASE_ORDER)
     assert not model.finished
     saved = json.loads((folder / "task-events.json").read_text())
     assert any(e["event"] == "step_planned" for e in saved["events"])
@@ -244,42 +220,3 @@ def test_live_task_keeps_five_phases_and_records_real_events(monkeypatch, tmp_pa
     assert history["events"][-1]["elapsed_seconds"] >= 0
     args.live_start = True
     assert pbi._capsule_live_command(args)["reason"] == "live_session_already_exists"
-
-
-def test_renderer_self_test_consumes_spool(tmp_path):
-    spool = tmp_path / "events.jsonl"
-    spool.write_text("\n".join([
-        json.dumps({"event": "task_started", "item": "REC-001",
-                    "title": "Windows probe", "workspace": str(tmp_path),
-                    "time": "2026-12-06T10:00:00+00:00"}),
-        json.dumps({"event": "phase_started", "phase": "init", "round": 1}),
-        json.dumps({"event": "phase_done", "phase": "init", "round": 1}),
-        json.dumps({"event": "task_finished", "ok": True, "round": 1}),
-    ]) + "\n", encoding="utf-8")
-    proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "pbi_capsule_win.py"),
-         "--spool", str(spool), "--self-test"],
-        capture_output=True, text=True, cwd=str(REPO_ROOT), timeout=20,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "REC-001" in proc.stdout
-    assert "Windows probe" in proc.stdout
-
-
-def test_renderer_self_test_consumes_replay(tmp_path):
-    replay = tmp_path / "task-events.json"
-    replay.write_text(json.dumps({
-        "schema_version": 1, "version": 1, "events": [
-            {"event": "task_started", "item": "REC-002", "title": "Replay",
-             "workspace": str(tmp_path)},
-            {"event": "phase_manual", "phase": "visual", "round": 1,
-             "reason": "visual_verified=false"},
-        ],
-    }), encoding="utf-8")
-    proc = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "pbi_capsule_win.py"),
-         "--replay", str(replay), "--self-test"],
-        capture_output=True, text=True, cwd=str(REPO_ROOT), timeout=20,
-    )
-    assert proc.returncode == 0, proc.stderr
-    assert "REC-002" in proc.stdout

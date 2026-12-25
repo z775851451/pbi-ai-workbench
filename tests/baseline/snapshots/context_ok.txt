@@ -1,5 +1,5 @@
 {
   "exit_code": 0,
-  "stdout": "{\n  \"context\": \"<PATH>/work-items/REC-001/context.md\",\n  \"evidence_hits\": 0,\n  \"incomplete_materials\": 0,\n  \"glossary_sources\": []\n}\n",
+  "stdout": "{\n  \"context\": \"<PATH>/work-items/REC-001/context.md\",\n  \"evidence_hits\": 0,\n  \"incomplete_materials\": 0,\n  \"glossary_sources\": [\n    \"<REPO>/glossary.json\"\n  ]\n}\n",
   "stderr": ""
 }
