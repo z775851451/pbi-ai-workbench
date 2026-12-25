@@ -175,7 +175,17 @@ def delivery_manifest(folder, item):
         "visual_verified": bool(spec.get("visual_verified", False)),
         "acceptance": "not_verified_by_manifest",
         "model_runs": model_runs,
-        "evidence": [str(p.relative_to(folder)) for p in (events_file, spec_path, folder / "model-snapshot") if p.exists()],
+        "evidence": [
+            str(p.relative_to(folder))
+            for p in (
+                events_file,
+                spec_path,
+                folder / "model-snapshot",
+                folder / "evidence" / "manifest.json",
+                folder / "evidence" / "gate-report.json",
+            )
+            if p.exists()
+        ],
         "limitations": ["Completion records do not independently verify model, data or rendered output.",
                         "Workbench guards do not intercept MCP or independently launched TE2 scripts."],
     }

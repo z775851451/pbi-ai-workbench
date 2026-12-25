@@ -424,6 +424,48 @@ def visual_children(detail):
     }]
 
 
+def gate_children(detail):
+    """Render M3 evidence & gate verification checks inside a gate phase."""
+    nodes = []
+    gate = detail.get("gate") if isinstance(detail.get("gate"), dict) else detail
+    checks = gate.get("checks") or []
+    if checks:
+        items = []
+        for idx, chk in enumerate(checks[:MAX_CHILDREN]):
+            if not isinstance(chk, dict):
+                continue
+            passed = bool(chk.get("passed"))
+            node = {
+                "id": "chk{}".format(idx),
+                "label": str(chk.get("id") or chk.get("kind") or "check"),
+                "value": "✓ 通过" if passed else ("✗ " + str(chk.get("status") or "fail")),
+                "tone": "done" if passed else "fail",
+            }
+            if chk.get("reason"):
+                node["note"] = [str(chk["reason"])]
+            items.append(node)
+        if items:
+            failed = sum(1 for c in checks if isinstance(c, dict) and not c.get("passed"))
+            nodes.append({
+                "id": "gate_checks", "label": "证据门禁项",
+                "value": "通过 {} · 失败 {}".format(len(items) - failed, failed),
+                "tone": "fail" if failed else "done",
+                "children": items,
+            })
+    missing = gate.get("missing_evidence") or []
+    if missing:
+        nodes.append({
+            "id": "missing_evidence", "label": "缺失证据",
+            "value": "、".join(map(str, missing)), "tone": "fail",
+        })
+    if gate.get("gate_report_path"):
+        nodes.append({
+            "id": "gate_report_path", "label": "门禁报告",
+            "value": str(gate["gate_report_path"]), "tone": "accent",
+        })
+    return nodes
+
+
 # Public compatibility name for older renderers and replay tooling.
 mcp_children = model_children
 
@@ -434,6 +476,7 @@ PHASE_BUILDERS = {
     "model": model_children,
     "check": check_children,
     "visual": visual_children,
+    "gate": gate_children,
 }
 
 
@@ -460,6 +503,8 @@ class CapsuleModel:
         self.steps = {}
         self.step_states = {}
         self.step_details = {}
+        self.evidence = None
+        self.gate = None
         self._plan_auto_expanded = False
         self.dirty = True
 
@@ -558,6 +603,8 @@ class CapsuleModel:
             self.steps = {}
             self.step_states = {}
             self.step_details = {}
+            self.evidence = None
+            self.gate = None
             self.task_label = "{} · {}".format(
                 self.item_id, basename(event.get("workspace", "")))
         elif kind == "phase_planned":
@@ -667,6 +714,12 @@ class CapsuleModel:
                     self.expanded.add(phase)
                     self.expanded.add("phase:{}/rounds".format(phase))
             self._record(phase, event, state)
+        elif kind == "evidence_collected":
+            self.evidence = event.get("evidence")
+        elif kind == "gate_passed":
+            self.gate = event.get("gate")
+        elif kind == "gate_failed":
+            self.gate = event.get("gate")
         elif kind == "task_finished":
             self.finished = True
             self.ok = event.get("ok")

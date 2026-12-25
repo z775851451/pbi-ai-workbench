@@ -10,6 +10,7 @@ EVENT_TYPES = (
     "phase_failed", "phase_manual", "round_started", "step_started",
     "step_done", "step_failed", "step_manual", "task_finished",
     "toggle_phase", "toggle_node",
+    "evidence_collected", "gate_passed", "gate_failed",
 )
 
 

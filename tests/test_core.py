@@ -17,11 +17,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_core_has_no_ui_dependencies():
-    """L3 must not pull AppKit/tkinter into the shared model."""
-    for module in (core, core_config, core_events, core_fs, core_plan, core_schema):
-        source = Path(module.__file__).read_text(encoding="utf-8")
-        assert "AppKit" not in source
-        assert "tkinter" not in source
+    """L3 must not pull AppKit/tkinter/PySide6 into the shared model."""
+    for path in sorted((REPO_ROOT / "core").glob("*.py")):
+        source = path.read_text(encoding="utf-8")
+        assert "AppKit" not in source, path.name
+        assert "tkinter" not in source, path.name
+        assert "PySide6" not in source, path.name
 
 
 def test_core_modules_import_without_gui():

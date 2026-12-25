@@ -11,6 +11,16 @@ from .plan import validate_plan, plan_document, load_plan
 from .stages import STAGE_ORDER, STAGE_GOALS, required_stages, validate_order
 from .templates import match_template, load_template, list_templates, template_dod
 from .workbench import load_workbench_config, v2_enabled
+from .evidence import (
+    EVIDENCE_KINDS,
+    EVIDENCE_FILES,
+    collect_evidence,
+    load_evidence_bundle,
+    load_row_count_records,
+    reconcile_row_counts,
+    redact_payload,
+)
+from .gates import DEFAULT_REQUIRED_EVIDENCE, evaluate_evidence_gate
 
 __all__ = [
     "SCHEMA_VERSION", "DOCUMENT_KINDS", "is_supported",
@@ -21,4 +31,8 @@ __all__ = [
     "STAGE_ORDER", "STAGE_GOALS", "required_stages", "validate_order",
     "match_template", "load_template", "list_templates", "template_dod",
     "load_workbench_config", "v2_enabled",
+    "EVIDENCE_KINDS", "EVIDENCE_FILES",
+    "collect_evidence", "load_evidence_bundle",
+    "load_row_count_records", "reconcile_row_counts", "redact_payload",
+    "DEFAULT_REQUIRED_EVIDENCE", "evaluate_evidence_gate",
 ]

@@ -30,7 +30,7 @@
 | 文件 | 职责 | 关键入口 |
 |---|---|---|
 | `pbi_workbench.py` | CLI 薄壳：命令解析/编排/PBIP 扫描/对账；文档读写与配置/事件/计划读取委托 `core/` | `init/refresh/new_item/context/validate_item/reconcile/run_task/ProgressBus/_execute_command/main` |
-| `core/` | L3 核心（M1 抽取）：schema 常量、原子写、配置加载、事件原语、计划接口；**不 import 任何 UI 库** | `schema.SCHEMA_VERSION`、`fs.atomic_write/read_json`、`config.load_workspace_config`、`events.read_events/fold_events`、`plan.load_plan/validate_plan` |
+| `core/` | L3 核心（M1~M3）：schema 常量、原子写、配置加载、事件原语、计划接口、证据采集与门禁；**不 import 任何 UI 库** | `schema.SCHEMA_VERSION`、`fs.atomic_write/read_json`、`config.load_workspace_config`、`events.read_events/fold_events`、`plan.load_plan/validate_plan`、`evidence.collect_evidence/reconcile_row_counts`、`gates.evaluate_evidence_gate` |
 | `pbi_progress_model.py` | UI 无关的共享状态与协议工具 | `CapsuleModel`、`PHASE_ORDER`、`control_id_for/prepare_control/iter_controls` |
 | `pbi_capsule.py` | macOS 胶囊渲染（PyObjC NSPanel + 继承 fd 管道） | `CapsuleController.tick_`、`handle_tree_click`、`build_ui/layout/rebuild` |
 | `pbi_capsule_win.py` | Windows 胶囊渲染（tkinter + JSONL spool，无 PyObjC/fd 继承） | `CapsuleWindow.tick`、`_on_row_click`、`--spool/--replay/--self-test` |
@@ -63,6 +63,7 @@
 │   ├── plan.json             # [开发中] 计划树（见 3.2）
 │   ├── task-events.json      # 事件存档（见 §4）
 │   ├── checks/  runs/<RUN>/  # run.json + comparison.json
+│   ├── evidence/             # [M3] manifest.json / query-results.json / refresh-log.json / row-count-reconcile.json / gate-report.json
 ├── releases/
 ```
 
@@ -108,6 +109,8 @@
 | `step_planned` | step(含 work_item_id/category_id) | 步骤默认 `pending` |
 | `phase_started/done/failed/manual` | phase/round/elapsed_seconds/detail | `_check_detail` 提供口径/分指标/gap 行 |
 | `step_started/done/failed/manual` | step_id, detail, reason | MCP 变更映射到计划叶子后回写 |
+| `evidence_collected` | evidence (manifest) | [M3] 采集落盘查询结果、刷新日志、行数对账及 SHA-256 清单 |
+| `gate_passed` / `gate_failed` | gate (report), reason | [M3] 收尾门禁校验结果；缺证据/对账失败时伴随 `phase_failed(gate)` 与 `task_finished(ok=false)` |
 | `task_finished` | ok/reason | 冻结总耗时 |
 | `toggle_phase` / `toggle_node` | phase / node | 控制事件（见 §6） |
 

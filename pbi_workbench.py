@@ -37,6 +37,10 @@ from core.config import load_workspace_config as _core_load_workspace_config
 from core.events import read_events as _core_read_events
 from core.plan import load_plan as _core_load_plan
 from core.plan import validate_plan as _core_validate_plan
+from core.evidence import collect_evidence as _core_collect_evidence
+from core.evidence import load_evidence_bundle as _core_load_evidence_bundle
+from core.gates import DEFAULT_REQUIRED_EVIDENCE as _DEFAULT_REQUIRED_EVIDENCE
+from core.gates import evaluate_evidence_gate as _core_evaluate_evidence_gate
 
 
 try:  # optional UI dependency; the CLI works without tkinter or a display
@@ -295,6 +299,31 @@ class ProgressBus:
         self._round = round_number
         self._emit({
             "event": "round_started", "round": round_number, "time": now(),
+        })
+
+    def evidence_collected(self, manifest):
+        self._emit({
+            "event": "evidence_collected",
+            "evidence": manifest,
+            "round": self._round,
+            "time": now(),
+        })
+
+    def gate_passed(self, report):
+        self._emit({
+            "event": "gate_passed",
+            "gate": report,
+            "round": self._round,
+            "time": now(),
+        })
+
+    def gate_failed(self, reason, report):
+        self._emit({
+            "event": "gate_failed",
+            "reason": reason,
+            "gate": report,
+            "round": self._round,
+            "time": now(),
         })
 
     def task_finished(self, ok, reason=None):
@@ -4211,7 +4240,7 @@ _INTERNAL_WORK_ITEM_FILES = {
     "run.json", "reconciliation.json", ".execution.lock",
 }
 _INTERNAL_WORK_ITEM_DIRS = {
-    "runs", "snapshots", "te2_backups", "__pycache__", ".git", ".venv", "node_modules",
+    "runs", "evidence", "snapshots", "te2_backups", "__pycache__", ".git", ".venv", "node_modules",
 }
 _NOISE_OUTPUT_SUFFIXES = (".out.txt", ".err.txt", ".log", ".tmp", ".lock", ".bak")
 _WORK_ITEM_OUTPUT_EXTS = {
@@ -4719,7 +4748,85 @@ def run_dax(workspace, query=None, *, query_file=None, server=None, timeout=60, 
     return result
 
 
+def _evidence_command(args):
+    """M3 evidence subcommand: collect, check (gate), or show work-item evidence."""
+    workspace = args.workspace
+    item = args.item
+    config(workspace)
+    folder = item_dir(workspace, item)
+    if not (folder / "item.json").is_file():
+        raise ValueError(f"Work item not found: {item}")
+
+    action = args.action
+    if action == "show":
+        bundle = _core_load_evidence_bundle(folder)
+        return {
+            "ok": bundle["manifest"] is not None,
+            "item": item,
+            "evidence": bundle,
+        }
+
+    if action == "collect":
+        check_result = None
+        runs_dir = folder / "runs"
+        if runs_dir.is_dir():
+            run_dirs = sorted(
+                (p for p in runs_dir.iterdir() if p.is_dir() and (p / "run.json").is_file()),
+                key=lambda p: p.stat().st_mtime,
+            )
+            if run_dirs:
+                latest_run = run_dirs[-1]
+                try:
+                    check_result = {"run": str(latest_run), "summary": read_json(latest_run / "run.json")}
+                except (OSError, ValueError):
+                    check_result = None
+        redact = ((_ENGINE_STATE.get("config") or {}).get("evidence") or {}).get("redact")
+        manifest = _core_collect_evidence(
+            folder,
+            item,
+            check_result=check_result,
+            row_counts=getattr(args, "row_counts", None),
+            query_results=getattr(args, "query_results", None),
+            refresh_log=getattr(args, "refresh_log", None),
+            redact_patterns=redact,
+            preserve_existing=bool(getattr(args, "merge", False)),
+        )
+        return {"ok": True, "item": item, "evidence": manifest}
+
+    if action == "check":
+        req_kinds = getattr(args, "require", None) or None
+        gate_report = _core_evaluate_evidence_gate(
+            folder,
+            item=item,
+            required_kinds=req_kinds,
+            config=_ENGINE_STATE.get("config"),
+            persist=True,
+        )
+        if getattr(args, "record_events", False):
+            events_path = folder / "task-events.json"
+            existing = read_json(events_path) if events_path.is_file() else {
+                "schema_version": SCHEMA_VERSION, "version": VERSION,
+                "created": now(), "failure": None, "events": [],
+            }
+            events = list(existing.get("events") or [])
+            if gate_report["passed"]:
+                events.append({"event": "gate_passed", "gate": gate_report, "time": now()})
+            else:
+                reason = "evidence_gate_failed: " + "; ".join(gate_report["reasons"])
+                events.append({"event": "phase_started", "phase": "gate", "detail": {"required_kinds": gate_report["required_kinds"]}, "time": now()})
+                events.append({"event": "phase_failed", "phase": "gate", "reason": reason, "detail": {"gate": gate_report}, "time": now()})
+                events.append({"event": "gate_failed", "reason": reason, "gate": gate_report, "time": now()})
+                existing["failure"] = reason
+            existing["events"] = events
+            write(events_path, existing)
+        return {"ok": gate_report["passed"], "item": item, "gate": gate_report}
+
+    raise ValueError(f"Unknown evidence action: {action}")
+
+
 def _execute_command(args):
+    if args.command == "evidence":
+        return _evidence_command(args)
     if args.command == "run":
         changes = None
         if getattr(args, "mcp_changes", None):
@@ -4736,6 +4843,11 @@ def _execute_command(args):
             args.tolerance, args.scope,
             max_rounds=args.max_rounds, mcp_changes=changes, round_inputs=round_inputs,
             pbip=getattr(args, "pbip", None),
+            row_counts=getattr(args, "row_counts", None),
+            query_results=getattr(args, "query_results", None),
+            refresh_log=getattr(args, "refresh_log", None),
+            evidence_gate=True if getattr(args, "evidence_gate", False) else None,
+            required_evidence=getattr(args, "require_evidence", None),
         )
     if args.command == "init":
         return init(args.project, args.materials, args.workspace, args.pbip)
@@ -5090,12 +5202,45 @@ def _refresh_summary_lines(workspace, folder, refresh_result, broken_count):
     return lines
 
 
+def _resolve_m3_gate_policy(
+    folder, *, row_counts=None, query_results=None, refresh_log=None,
+    evidence_gate=None, required_evidence=None,
+):
+    """Decide whether M3 gate enforcement is active and which evidence kinds are required.
+
+    Legacy v1 CLI invocations without M3 flags/inputs stay byte-identical
+    (evidence files are still collected quietly on disk without changing v1
+    stdout or event stream). Passing any M3 flag/input or ``evidence_gate=True``
+    activates strict M3 gate verification and explicit failure events.
+    """
+    if evidence_gate is False:
+        return False, ()
+    if evidence_gate is True or evidence_gate == "strict":
+        return True, tuple(required_evidence) if required_evidence else _DEFAULT_REQUIRED_EVIDENCE
+    has_m3_inputs = any(
+        val is not None
+        for val in (row_counts, query_results, refresh_log, required_evidence)
+    ) or (Path(folder) / "checks" / "row-counts.json").is_file()
+    if has_m3_inputs:
+        return True, tuple(required_evidence) if required_evidence else _DEFAULT_REQUIRED_EVIDENCE
+    if _ENGINE_STATE["mode"] == "v2":
+        cfg_gate = (_ENGINE_STATE.get("config") or {}).get("gate") or {}
+        if cfg_gate.get("require_evidence", True):
+            configured = cfg_gate.get("required_evidence")
+            if isinstance(configured, (list, tuple)) and configured:
+                return True, tuple(configured)
+            return True, ("query_results", "refresh_log")
+    return False, ()
+
+
 def run_task(
     project, materials, workspace, item, title,
     actual, baseline, keys, metrics, tolerance, scope,
     max_rounds=3, mcp_changes=None, ignore_totals=False,
     round_inputs=None, pbip=None,
     rel_tolerance=None, blank_key_as=None, clean_numeric=False,
+    row_counts=None, query_results=None, refresh_log=None,
+    evidence_gate=None, required_evidence=None,
 ):
     """Orchestrate init -> refresh -> mcp -> check (+visual) with rounds.
 
@@ -5153,7 +5298,15 @@ def run_task(
         }
 
         PROGRESS.phase_started("refresh", {})
+        refresh_started_at = now()
+        refresh_t0 = time.time()
         refresh_result = refresh(workspace)
+        refresh_elapsed = round(time.time() - refresh_t0, 3)
+        refresh_timing = {
+            "started_at": refresh_started_at,
+            "finished_at": now(),
+            "elapsed_seconds": refresh_elapsed,
+        }
         broken_count = _count_broken_references(workspace)
         PROGRESS.phase_done({
             "counters": {
@@ -5171,6 +5324,16 @@ def run_task(
             _emit_v2_stage("plan", "started", {"mode": "template"})
             _emit_v2_stage("plan", "done", {})
 
+        gate_active, gate_required_kinds = _resolve_m3_gate_policy(
+            folder,
+            row_counts=row_counts,
+            query_results=query_results,
+            refresh_log=refresh_log,
+            evidence_gate=evidence_gate,
+            required_evidence=required_evidence,
+        )
+        redact_patterns = ((_ENGINE_STATE.get("config") or {}).get("evidence") or {}).get("redact")
+
         round_num = 0
         check_result = None
         while True:
@@ -5179,9 +5342,36 @@ def run_task(
                 PROGRESS.round_started(round_num)
             if round_num > max_rounds:
                 PROGRESS.phase_failed("max rounds reached", {"max_rounds": max_rounds})
+                manifest = _core_collect_evidence(
+                    folder,
+                    item,
+                    check_result=check_result,
+                    refresh_result=refresh_result,
+                    broken_references=broken_count,
+                    refresh_timing=refresh_timing,
+                    row_counts=row_counts,
+                    query_results=query_results,
+                    refresh_log=refresh_log,
+                    redact_patterns=redact_patterns,
+                )
+                extra = {}
+                if gate_active:
+                    PROGRESS.evidence_collected(manifest)
+                    gate_report = _core_evaluate_evidence_gate(
+                        folder,
+                        item=item,
+                        required_kinds=gate_required_kinds,
+                        check_result=check_result,
+                        config=_ENGINE_STATE.get("config"),
+                        persist=True,
+                    )
+                    if not gate_report["passed"]:
+                        gate_reason = "evidence_gate_failed: " + "; ".join(gate_report["reasons"])
+                        PROGRESS.gate_failed(gate_reason, gate_report)
+                    extra = {"evidence": manifest, "gate": gate_report}
                 PROGRESS.task_finished(False, "max_rounds_reached")
                 _write_task_events(workspace, item, "max_rounds_reached")
-                return {"ok": False, "reason": "max_rounds_reached", "rounds": round_num}
+                return {"ok": False, "reason": "max_rounds_reached", "rounds": round_num, **extra}
 
             changes = (
                 (mcp_changes or {}).get(str(round_num))
@@ -5249,6 +5439,57 @@ def run_task(
                 "reconcile " + status,
                 dict(check_detail, status=status, run=check_result["run"]))
 
+        # M3: Always persist structured evidence files on disk after run check.
+        manifest = _core_collect_evidence(
+            folder,
+            item,
+            check_result=check_result,
+            refresh_result=refresh_result,
+            broken_references=broken_count,
+            refresh_timing=refresh_timing,
+            row_counts=row_counts,
+            query_results=query_results,
+            refresh_log=refresh_log,
+            redact_patterns=redact_patterns,
+        )
+        gate_report = None
+        if gate_active:
+            PROGRESS.evidence_collected(manifest)
+            gate_report = _core_evaluate_evidence_gate(
+                folder,
+                item=item,
+                required_kinds=gate_required_kinds,
+                check_result=check_result,
+                config=_ENGINE_STATE.get("config"),
+                persist=True,
+            )
+            if not gate_report["passed"]:
+                gate_reason = "evidence_gate_failed: " + "; ".join(gate_report["reasons"])
+                PROGRESS.phase_started("gate", {
+                    "required_kinds": gate_report["required_kinds"],
+                    "manifest_path": gate_report["manifest_path"],
+                })
+                PROGRESS.phase_failed(gate_reason, {
+                    "gate": gate_report,
+                    "missing_evidence": gate_report["missing_evidence"],
+                    "failed_checks": gate_report["failed_checks"],
+                    "reasons": gate_report["reasons"],
+                    "summary_lines": gate_report["reasons"][:5],
+                })
+                PROGRESS.gate_failed(gate_reason, gate_report)
+                PROGRESS.task_finished(False, gate_reason)
+                _write_task_events(workspace, item, gate_reason)
+                return {
+                    "ok": False,
+                    "reason": "evidence_gate_failed",
+                    "detail": gate_reason,
+                    "rounds": round_num,
+                    "check": check_result,
+                    "evidence": manifest,
+                    "gate": gate_report,
+                }
+            PROGRESS.gate_passed(gate_report)
+
         PROGRESS.phase_started("visual", {"mode": "manual-desktop-check"})
         PROGRESS.phase_manual(
             "visual_verified=false",
@@ -5258,7 +5499,11 @@ def run_task(
             _emit_v2_stage("accept", "manual", {"visual_verified": False})
         PROGRESS.task_finished(True)
         _write_task_events(workspace, item, None)
-        return {"ok": True, "rounds": round_num, "check": check_result}
+        result = {"ok": True, "rounds": round_num, "check": check_result}
+        if gate_active:
+            result["evidence"] = manifest
+            result["gate"] = gate_report
+        return result
     except Exception as exc:
         PROGRESS.phase_failed(str(exc))
         PROGRESS.task_finished(False, str(exc))
@@ -5477,6 +5722,26 @@ def main():
         help="Progress display: auto (default), on (floating window), off.",
     )
     run_cmd.add_argument("--pbip")
+    run_cmd.add_argument(
+        "--row-counts", type=path, default=None,
+        help="M3: JSON/CSV file with source-table vs model-table row counts.",
+    )
+    run_cmd.add_argument(
+        "--query-results", type=path, default=None,
+        help="M3: Optional JSON/CSV file with additional query results evidence.",
+    )
+    run_cmd.add_argument(
+        "--refresh-log", type=path, default=None,
+        help="M3: Optional JSON file with dataset/model refresh log entries.",
+    )
+    run_cmd.add_argument(
+        "--evidence-gate", action="store_true",
+        help="M3: Enforce evidence completeness and row-count gate at run completion.",
+    )
+    run_cmd.add_argument(
+        "--require-evidence", action="append", default=None,
+        help="M3: Required evidence kind(s) for gate check (repeatable).",
+    )
     command = commands.add_parser("init")
     command.add_argument("project", type=path)
     command.add_argument("materials", type=path)
@@ -5681,6 +5946,21 @@ def main():
         help="Seconds to wait for the standby Qt hub IPC listener.",
     )
 
+    evidence_cmd = commands.add_parser(
+        "evidence", help="M3: Collect, check (gate), or inspect structured work-item evidence.")
+    evidence_cmd.add_argument("action", choices=("collect", "check", "show"))
+    evidence_cmd.add_argument("workspace", type=path)
+    evidence_cmd.add_argument("item")
+    evidence_cmd.add_argument("--row-counts", type=path, default=None)
+    evidence_cmd.add_argument("--query-results", type=path, default=None)
+    evidence_cmd.add_argument("--refresh-log", type=path, default=None)
+    evidence_cmd.add_argument("--require", action="append", default=None)
+    evidence_cmd.add_argument("--merge", action="store_true",
+                              help="Preserve previously collected evidence files for unspecified kinds.")
+    evidence_cmd.add_argument("--record-events", action="store_true",
+                              help="Append gate_passed/gate_failed events to task-events.json.")
+    evidence_cmd.add_argument("--progress", choices=("off",), default="off")
+
     args = parser.parse_args()
     if getattr(args, "engine", "v1") == "v2":
         try:
@@ -5766,7 +6046,7 @@ def main():
             }[result["summary"]["status"]]
         if args.command == "validate":
             return 0 if result["ok"] else 1
-        if args.command in {"apply-plan", "task"} or (
+        if args.command in {"apply-plan", "task", "evidence"} or (
                 args.command == "new" and (
                     getattr(args, "start_capsule", False)
                     or (getattr(args, "complexity", None) == "complex"
