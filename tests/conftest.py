@@ -19,6 +19,8 @@ os.environ["QT_QPA_PLATFORM"] = "offscreen"
 os.environ["PYTHONUTF8"] = "1"
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 SCRIPT = REPO_ROOT / "pbi_workbench.py"
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
