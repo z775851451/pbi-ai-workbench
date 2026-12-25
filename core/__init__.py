@@ -21,6 +21,13 @@ from .evidence import (
     redact_payload,
 )
 from .gates import DEFAULT_REQUIRED_EVIDENCE, evaluate_evidence_gate
+from .gateway import (
+    GATEWAY_PROTOCOL,
+    GATEWAY_METHODS,
+    AgentGateway,
+    create_http_server,
+    validate_task_request,
+)
 
 __all__ = [
     "SCHEMA_VERSION", "DOCUMENT_KINDS", "is_supported",
@@ -35,4 +42,6 @@ __all__ = [
     "collect_evidence", "load_evidence_bundle",
     "load_row_count_records", "reconcile_row_counts", "redact_payload",
     "DEFAULT_REQUIRED_EVIDENCE", "evaluate_evidence_gate",
+    "GATEWAY_PROTOCOL", "GATEWAY_METHODS",
+    "AgentGateway", "create_http_server", "validate_task_request",
 ]

@@ -41,6 +41,9 @@ from core.evidence import collect_evidence as _core_collect_evidence
 from core.evidence import load_evidence_bundle as _core_load_evidence_bundle
 from core.gates import DEFAULT_REQUIRED_EVIDENCE as _DEFAULT_REQUIRED_EVIDENCE
 from core.gates import evaluate_evidence_gate as _core_evaluate_evidence_gate
+from core.gateway import AgentGateway as _CoreAgentGateway
+from core.gateway import create_http_server as _core_create_http_server
+from core.gateway import GATEWAY_TASK_FILENAME as _GATEWAY_TASK_FILENAME
 
 
 try:  # optional UI dependency; the CLI works without tkinter or a display
@@ -4237,7 +4240,7 @@ _INTERNAL_WORK_ITEM_FILES = {
     "delivery.json", "execution.json", "context.md", "task-events.json",
     "capsule-live.jsonl", "capsule-session.json", "capsule-consumed.json",
     "plan-sync-signature.json", "headless-events.jsonl", "self-checks.json",
-    "run.json", "reconciliation.json", ".execution.lock",
+    "run.json", "reconciliation.json", ".execution.lock", _GATEWAY_TASK_FILENAME,
 }
 _INTERNAL_WORK_ITEM_DIRS = {
     "runs", "evidence", "snapshots", "te2_backups", "__pycache__", ".git", ".venv", "node_modules",
@@ -4822,6 +4825,154 @@ def _evidence_command(args):
         return {"ok": gate_report["passed"], "item": item, "gate": gate_report}
 
     raise ValueError(f"Unknown evidence action: {action}")
+
+
+_GATEWAY_EXEC_LOCK = threading.Lock()
+
+
+def create_agent_gateway(*, enforce_allowed_agents=False):
+    """Build an M4 AgentGateway backed by this Workbench's run_task & ProgressBus."""
+
+    def _bootstrap(spec):
+        workspace = spec["workspace"]
+        item = spec["item"]
+        if not (workspace / "workspace.json").is_file():
+            init(spec["project"], spec["materials"], workspace, spec.get("pbip"))
+        folder = item_dir(workspace, item)
+        if not (folder / "item.json").is_file():
+            new_item(workspace, item, spec["title"])
+
+    def _runner(spec, on_event):
+        with _GATEWAY_EXEC_LOCK:
+            prev_listener = PROGRESS._event_listener
+            prev_mode = _ENGINE_STATE["mode"]
+            prev_config = _ENGINE_STATE["config"]
+            try:
+                if spec.get("engine") == "v2":
+                    from core.workbench import load_workbench_config as _load_wb
+                    _ENGINE_STATE["mode"] = "v2"
+                    _ENGINE_STATE["config"] = _load_wb(spec["workspace"])
+                else:
+                    _ENGINE_STATE["mode"] = "v1"
+                    _ENGINE_STATE["config"] = None
+                PROGRESS.set_event_listener(on_event)
+                return run_task(
+                    spec["project"],
+                    spec["materials"],
+                    spec["workspace"],
+                    spec["item"],
+                    spec["title"],
+                    spec["actual"],
+                    spec["baseline"],
+                    spec["keys"],
+                    spec["metrics"],
+                    spec["tolerance"],
+                    spec["scope"],
+                    max_rounds=spec["max_rounds"],
+                    mcp_changes=spec["mcp_changes"],
+                    ignore_totals=spec["ignore_totals"],
+                    round_inputs=spec["round_inputs"],
+                    pbip=spec.get("pbip"),
+                    rel_tolerance=spec.get("rel_tolerance"),
+                    blank_key_as=spec.get("blank_key_as"),
+                    clean_numeric=spec["clean_numeric"],
+                    row_counts=spec.get("row_counts"),
+                    query_results=spec.get("query_results"),
+                    refresh_log=spec.get("refresh_log"),
+                    evidence_gate=spec.get("evidence_gate"),
+                    required_evidence=spec.get("required_evidence"),
+                )
+            finally:
+                PROGRESS.set_event_listener(prev_listener)
+                _ENGINE_STATE["mode"] = prev_mode
+                _ENGINE_STATE["config"] = prev_config
+
+    return _CoreAgentGateway(
+        runner=_runner,
+        bootstrapper=_bootstrap,
+        enforce_allowed_agents=enforce_allowed_agents,
+    )
+
+
+def _gateway_command(args):
+    """M4 gateway CLI entrypoint: submit, events, result, evidence, list, stdio, serve."""
+    gw = create_agent_gateway(
+        enforce_allowed_agents=bool(getattr(args, "enforce_allowed_agents", False)),
+    )
+    action = args.gateway_action
+
+    if action == "stdio":
+        gw.serve_stdio(sys.stdin, sys.stdout)
+        return {"_raw_handled": True, "ok": True}
+
+    if action == "serve":
+        host = getattr(args, "host", "127.0.0.1")
+        port = int(getattr(args, "port", 8765))
+        server = _core_create_http_server(gw, host=host, port=port)
+        actual_host, actual_port = server.server_address
+        print(json.dumps({
+            "ok": True,
+            "listening": f"http://{actual_host}:{actual_port}",
+            "host": actual_host,
+            "port": actual_port,
+        }, ensure_ascii=False), flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.server_close()
+        return {"_raw_handled": True, "ok": True}
+
+    if action == "submit":
+        req_path = Path(args.request)
+        if not req_path.is_file():
+            raise ValueError(f"Gateway request file not found: {req_path}")
+        payload = read_json(req_path)
+        if not isinstance(payload, dict):
+            raise ValueError("Gateway request must be a JSON object.")
+        if getattr(args, "envelope", False):
+            payload = dict(payload, envelope=True)
+        stream_events = bool(getattr(args, "stream_events", False))
+
+        def _stream(ev, seq):
+            if stream_events:
+                print(
+                    json.dumps({"seq": seq, "event": ev}, ensure_ascii=False),
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        return gw.submit_task(payload, on_event=_stream if stream_events else None)
+
+    if action == "events":
+        res = gw.get_events(
+            args.workspace,
+            args.item,
+            since_seq=getattr(args, "since", 0),
+            envelope=bool(getattr(args, "envelope", False)),
+        )
+        if getattr(args, "jsonl", False) and res.get("ok"):
+            for ev in res["events"]:
+                print(json.dumps(ev, ensure_ascii=False))
+            return {"_raw_handled": True, "ok": True}
+        return res
+
+    if action == "result":
+        return gw.get_result(args.workspace, args.item)
+
+    if action == "evidence":
+        return gw.get_evidence(
+            args.workspace,
+            args.item,
+            kind=getattr(args, "kind", None),
+            verify_gate=bool(getattr(args, "verify_gate", False)),
+        )
+
+    if action == "list":
+        return gw.list_tasks(args.workspace)
+
+    raise ValueError(f"Unknown gateway action: {action}")
 
 
 def _execute_command(args):
@@ -5961,6 +6112,50 @@ def main():
                               help="Append gate_passed/gate_failed events to task-events.json.")
     evidence_cmd.add_argument("--progress", choices=("off",), default="off")
 
+    gateway_cmd = commands.add_parser(
+        "gateway", help="M4: External Agent Gateway (submit plans, stream events, fetch results & M3 evidence).")
+    gateway_cmd.add_argument(
+        "--enforce-allowed-agents", action="store_true",
+        help="Validate actor.id against workbench.yaml agents.allowed.",
+    )
+    gw_sub = gateway_cmd.add_subparsers(dest="gateway_action", required=True)
+
+    gw_submit = gw_sub.add_parser("submit", help="Submit a JSON task request (with optional plan tree).")
+    gw_submit.add_argument("request", type=path, help="Path to JSON task request file.")
+    gw_submit.add_argument("--stream-events", action="store_true",
+                           help="Stream live JSONL events to stderr during execution.")
+    gw_submit.add_argument("--envelope", action="store_true",
+                           help="Wrap streamed events in core.events envelope.")
+
+    gw_events = gw_sub.add_parser("events", help="Read task event stream from disk.")
+    gw_events.add_argument("workspace", type=path)
+    gw_events.add_argument("item")
+    gw_events.add_argument("--since", type=int, default=0)
+    gw_events.add_argument("--envelope", action="store_true")
+    gw_events.add_argument("--jsonl", action="store_true",
+                           help="Emit one JSON event per line instead of a wrapper object.")
+
+    gw_result = gw_sub.add_parser("result", help="Fetch task status, result, and M3 gate summary.")
+    gw_result.add_argument("workspace", type=path)
+    gw_result.add_argument("item")
+
+    gw_evidence = gw_sub.add_parser("evidence", help="Fetch M3 evidence bundle or one evidence kind.")
+    gw_evidence.add_argument("workspace", type=path)
+    gw_evidence.add_argument("item")
+    gw_evidence.add_argument("--kind", default=None,
+                             help="Optional kind: query_results, refresh_log, or row_count_reconcile.")
+    gw_evidence.add_argument("--verify-gate", action="store_true",
+                             help="Re-evaluate M3 gate integrity live without mutating files.")
+
+    gw_list = gw_sub.add_parser("list", help="List all work items in a workspace.")
+    gw_list.add_argument("workspace", type=path)
+
+    gw_sub.add_parser("stdio", help="Serve JSON-RPC 2.0 NDJSON gateway over stdin/stdout.")
+
+    gw_serve = gw_sub.add_parser("serve", help="Run loopback HTTP + SSE gateway server.")
+    gw_serve.add_argument("--host", default="127.0.0.1")
+    gw_serve.add_argument("--port", type=int, default=8765)
+
     args = parser.parse_args()
     if getattr(args, "engine", "v1") == "v2":
         try:
@@ -5970,6 +6165,15 @@ def main():
         except (OSError, ValueError) as exc:
             print("Error: v2 engine config: %s" % exc, file=sys.stderr)
             return 3
+    if args.command == "gateway":
+        try:
+            result = _gateway_command(args)
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False, indent=2))
+            return 2
+        if not result.get("_raw_handled"):
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
     if args.command == "hub":
         result = _hub_command(args)
         if not result.get("ok"):
