@@ -167,7 +167,7 @@ task_started → [若 plan.json 存在] goal_planned → work_item/category/step
 | manual | ◌ | manual | 是（进度走满，但不算通过；状态行另报"N 项待人工确认"） |
 | pending | ○ | pending | 否 |
 
-父节点状态取该阶段最新事件；`status_line` 附加"曾失败：第 N 轮 xxx"（历史按 `(phase, round)` 保留）。`visual` 阶段发 `phase_manual`，`visual_verified=false` 永不画绿勾。总耗时在 `task_finished` 后冻结（`finished_at` 固定，`elapsed()` 不再增长）；窗口默认**手动关闭**，`PBI_CAPSULE_AUTOCLOSE=<秒>` 才启用自动关闭（成功且 ok 时调度一次）。
+父节点状态取该阶段最新事件；`status_line` 附加"曾失败：第 N 轮 xxx"（历史按 `(phase, round)` 保留）。`visual` 阶段发 `phase_manual`，`visual_verified=false` 永不画绿勾（画 `◌`）。总耗时在 `task_finished` 后冻结（`finished_at` 固定，`elapsed()` 不再增长）；成功默认 30s 自动关闭（`PBI_CAPSULE_AUTOCLOSE=0` 常驻）。M5b 新增 UI 无关多任务模型 `MultiTaskCapsuleModel` 与 `resolve_autoclose_seconds()`，浮窗同屏展示多个 gateway 任务、高亮当前任务并支持点选切换。
 
 ### 5.4 事件应用（`CapsuleModel.apply`）
 
@@ -175,12 +175,12 @@ task_started → [若 plan.json 存在] goal_planned → work_item/category/step
 
 ## 6. 控制通道与回放
 
-**跨平台传输**（M2 后）：macOS 用 `os.pipe()` + `pass_fds` 把事件流送给 `pbi_capsule.py`；Windows 无法可靠继承 fd，改由 CLI 把事件追加到 `~/.pbi-workbench/capsules/<control_id>.events.jsonl`（`_SpoolWriter`），`pbi_capsule_win.py` 轮询该文件。两者共用 `CapsuleModel` 与 `~/.pbi-workbench/capsules/*.jsonl` 控制通道，`capsule <phase>` 远程展开逻辑不变。任何平台缺 GUI 依赖或非 TTY 时都降级 stderr 行，不影响 CLI 输出。
+**跨平台传输与统一事件源**（M2 / M5a）：`core/events.py` 提供 `unwrap_event / parse_sse_lines / extract_events_from_text / read_event_stream`，统一解析原始事件、v2 `core.events.envelope`、JSON-RPC 2.0 `task.event` 通知、NDJSON 与 SSE 帧。`pbi_progress_model.py` 提供 `load_replay_events` 与 `GatewayEventFollower`，支持 `--replay` 直接回放 M4 Gateway 导出事件，以及 `--follow <gateway源>`（HTTP/SSE、JSON-RPC stdio、文件、工作区）跟随实时流。任何平台缺 GUI 依赖或非 TTY 时都降级 stderr 行，不影响 CLI 输出。
 
 - 通道文件：`~/.pbi-workbench/capsules/<control_id>.jsonl`（上行指令）+ `.json`（manifest）+ `.log`（胶囊 stderr）。
 - `control_id_for(command, workspace, item, pid)`：sha1 前 12 位，保证同命令同工作项可寻址。
 - `iter_controls()` 按 pid 存活过滤；`_capsule_command` 支持按 `--workspace/--item/--task` 过滤后向 `.jsonl` 追加 `toggle_phase` 事件，胶囊端 `tail_control` 线程轮询消费。
-- 回放：`capsule --replay <task-events.json>` 启动新胶囊，只读渲染，不恢复展开状态与窗口位置。
+- 回放与跟随：`capsule --replay <file>` 支持 `task-events.json` 及 gateway 导出的 JSON/JSONL/SSE；`capsule --follow <source>` 实时跟随 M4 Agent Gateway 事件流。
 - 清理：Esc 与 ✕ 走 `controller._terminate()` → `cleanup_control` 删 manifest；`.jsonl/.log` 目前靠手动清理 `[规划中]`。
 
 ## 7. UI 实现要点（pbi_capsule.py）
@@ -194,9 +194,9 @@ task_started → [若 plan.json 存在] goal_planned → work_item/category/step
 
 ## 8. 开发工作流
 
-1. **环境**：`.venv`（py3.9 亦可跑，CI 矩阵覆盖 3.9/3.13/3.15）。安装 PyObjC 仅影响胶囊，缺失自动降级 stderr 行。
-2. **测试**：`python -m pytest tests -q`。93 例原测试 + `tests/baseline/` 19 例 CLI 快照 + `tests/test_core.py` 13 例核心层测试。**树形/层级改动必须包含结构断言**；CLI 断言不要写绝对路径（CI 矩阵会挂，曾用 `/Users/yuanbo/...` 翻车）。CLI 输出快照在 `tests/baseline/snapshots/`，靠 `PBIWB_RECORD_SNAPSHOTS=1` 重录；M1 后已验证 11 个命令输出与 git HEAD 的 v1 逐字节一致。沙箱/仓库内临时目录会触发 `init` 的 git 门禁，跑测试用 `--basetemp=/tmp/pbiwb-basetemp`。
-   - **core 分层纪律**：`core/` 只能依赖标准库与 `pbi_progress_model`，禁止 import AppKit/tkinter，禁止直接读 PBIP 文件；CLI 侧的 `read_json/write/config/_load_plan` 是 core 的 v1 兼容别名，改它们等于改 core。
+1. **环境**：`.venv`（py3.9 亦可跑，CI 矩阵覆盖 3.9/3.13/3.15）。根目录 `pytest.ini` 已配置 `pythonpath = .`，本地裸跑 `python -m pytest tests/ -q` 可直接解析顶层模块。安装 PyObjC/PySide6 仅影响胶囊，缺失自动降级 stderr 行。
+2. **测试**：`python -m pytest tests/ -q --basetemp=/tmp/pbiwb-basetemp`。包含原测试、`tests/baseline/` 19 例 CLI 快照（20 份 golden）、`test_core.py` 及 M3/M4/M5a/M5b 测试。**树形/层级改动必须包含结构断言**；CLI 断言不要写绝对路径（CI 矩阵会挂，曾用 `/Users/yuanbo/...` 翻车）。CLI 输出快照在 `tests/baseline/snapshots/`，靠 `PBIWB_RECORD_SNAPSHOTS=1` 重录；M1 后已验证 11 个命令输出与 git HEAD 的 v1 逐字节一致。沙箱/仓库内临时目录会触发 `init` 的 git 门禁，跑测试用 `--basetemp=/tmp/pbiwb-basetemp`。
+   - **core 分层纪律**：`core/` 只能依赖标准库与 `pbi_progress_model`，禁止 import AppKit/tkinter/PySide6，禁止直接读 PBIP 文件；CLI 侧的 `read_json/write/config/_load_plan` 是 core 的 v1 兼容别名，改它们等于改 core。
 3. **真机验证**（改胶囊/模型后必做）：
    - 重启演示进程——**已运行的胶囊不会加载新代码**；
    - 胶囊 stderr 必须落文件（构造 Popen 时 `stderr=open(log)`），禁止 DEVNULL；

@@ -88,6 +88,7 @@ from pbi_progress_model import (
     derive_checklist,
     GatewayEventFollower,
     load_replay_events,
+    resolve_autoclose_seconds,
     unwrap_event,
 )
 
@@ -301,6 +302,8 @@ class TaskSession:
         self.active_elapsed = 0.0
         self.active_since = None
         self.is_replay = False
+        self.finished = False
+        self.finished_ok = None
         self.elapsed = 0
         self.current_text = "准备中…"
         self.archived = False
@@ -459,7 +462,7 @@ class TaskSession:
 
     def is_timer_running(self) -> bool:
         """True only while actively working (not paused/failed/finished/awaiting confirmation)."""
-        if self.status != "running":
+        if self.finished or self.status != "running":
             return False
         if self.has_failed_phase():
             return False
@@ -771,6 +774,8 @@ class TaskSession:
                 self.title = ev["title"]
             if ev.get("complexity") in COMPLEXITY_LEVELS:
                 self._apply_complexity(ev["complexity"], explicit=True)
+            self.finished = False
+            self.finished_ok = None
             self.status = "running"
             self.current_text = "任务已启动"
         elif kind == "task_ready":
@@ -787,6 +792,8 @@ class TaskSession:
                 if self.focus_text:
                     self.current_text = self.focus_text
         elif kind == "task_resumed":
+            self.finished = False
+            self.finished_ok = None
             self.status = "running"
             self.current_text = "任务已恢复"
         elif kind == "task_mode_changed":
@@ -974,6 +981,8 @@ class TaskSession:
             self.plan_confirmation_requested = False
             self._refresh_workspace_meta()
             ok = bool(ev.get("ok", True))
+            self.finished = True
+            self.finished_ok = ok
             check_missing = (
                 ev.get("check_executed") is False
                 and (self.phases.get("check") or {}).get("status", "pending") == "pending"
@@ -1768,6 +1777,66 @@ HUB_HTML = r"""<!DOCTYPE html>
     border-color: rgba(255, 255, 255, 0.16); color: var(--ink);
     box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
   }
+  .task-switcher {
+    display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px;
+    padding: 6px 8px; border-radius: 12px;
+    background: rgba(248, 250, 252, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.24);
+  }
+  .task-pill {
+    display: inline-flex; align-items: center; gap: 5px;
+    max-width: 100%; padding: 4px 9px; border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.28);
+    background: rgba(255, 255, 255, 0.78); color: var(--body);
+    font-size: 11px; font-weight: 600; cursor: pointer;
+    transition: border-color 0.16s ease, background 0.16s ease, box-shadow 0.16s ease;
+  }
+  .task-pill:hover {
+    border-color: rgba(59, 130, 246, 0.45);
+    background: rgba(255, 255, 255, 0.96);
+  }
+  .task-pill.active {
+    border-color: rgba(37, 99, 235, 0.72);
+    background: linear-gradient(135deg, rgba(219, 234, 254, 0.94), rgba(239, 246, 255, 0.92));
+    color: #1D4ED8;
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.18);
+  }
+  .task-pill .tp-label {
+    max-width: 150px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .task-pill .tp-time { font-size: 10px; opacity: 0.78; }
+  .task-pill .tp-icon.done { color: #059669; }
+  .task-pill .tp-icon.manual { color: #D97706; }
+  .task-pill .tp-icon.fail { color: #DC2626; }
+  .task-pill .tp-icon.run { color: #2563EB; }
+  .task-pill .tp-icon.pending { color: #94A3B8; }
+  .glass-card.selected {
+    border-color: rgba(37, 99, 235, 0.56);
+    box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.16), 0 8px 22px rgba(15, 23, 42, 0.08);
+  }
+  .gh-item.selected {
+    border-color: rgba(37, 99, 235, 0.56);
+    box-shadow: 0 0 0 1.5px rgba(59, 130, 246, 0.22);
+  }
+  body.dark .task-switcher {
+    background: rgba(15, 23, 42, 0.58);
+    border-color: rgba(255, 255, 255, 0.10);
+  }
+  body.dark .task-pill {
+    background: rgba(30, 41, 59, 0.78);
+    border-color: rgba(255, 255, 255, 0.12);
+    color: var(--body);
+  }
+  body.dark .task-pill.active {
+    border-color: rgba(96, 165, 250, 0.75);
+    background: rgba(30, 58, 138, 0.55);
+    color: #BFDBFE;
+    box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.22);
+  }
+  body.dark .glass-card.selected {
+    border-color: rgba(96, 165, 250, 0.62);
+    box-shadow: 0 0 0 2px rgba(96, 165, 250, 0.20), 0 10px 26px rgba(0, 0, 0, 0.36);
+  }
 </style>
 </head>
 <body>
@@ -2546,10 +2615,13 @@ HUB_HTML = r"""<!DOCTYPE html>
       }
     }
 
-    function handleCardClick(e) {
+    function handleCardClick(e, key) {
       if (suppressNextClick) {
         suppressNextClick = false;
         return;
+      }
+      if (key && bridge && bridge.selectTask) {
+        bridge.selectTask(key);
       }
       bridge && bridge.toggleCollapse();
     }
@@ -2654,6 +2726,8 @@ HUB_HTML = r"""<!DOCTYPE html>
           rightTag = sysIco('st_paused', 'amber', '已暂停');
         } else if (s.awaiting_plan_confirmation) {
           rightTag = sysIco('st_plan_wait', 'amber', '待确认方案');
+        } else if (s.has_manual) {
+          rightTag = sysIco('st_attn', 'amber', '◌ 待人工确认');
         } else if (s.needs_attention) {
           rightTag = sysIco('st_attn', 'amber', '待处理');
         } else if (s.status === 'done') {
@@ -2678,7 +2752,7 @@ HUB_HTML = r"""<!DOCTYPE html>
         const cxBadge = sysIco(cxIcoName, cxTone, `任务复杂度：${s.complexity_label || '完整流'}`, { sm: true, extraCls: `cx-dot ${cxCls}` });
 
         return `
-          <div class="gh-item" onclick="handleCardClick(event)">
+          <div class="gh-item${s.selected ? ' selected' : ''}" onclick="handleCardClick(event, '${kEsc}')">
             <canvas class="aqua-canvas" data-aqua="${esc(key)}" style="inset:0;width:100%;height:100%;border-radius:14px;"></canvas>
             <div class="gh-r1">
               ${cxBadge}
@@ -2722,6 +2796,8 @@ HUB_HTML = r"""<!DOCTYPE html>
         badgeHtml = sysIco('st_stopped', 'red', '任务状态：已停止');
       } else if (s.status === 'simulated') {
         badgeHtml = sysIco('st_sim_done', 'amber', '任务状态：模拟完成');
+      } else if (s.has_manual) {
+        badgeHtml = sysIco('st_attn', 'amber', '任务状态：◌ 待人工确认');
       } else if (s.status === 'done') {
         badgeHtml = sysIco(
           s.visual_verified ? 'st_signed' : 'st_done',
@@ -2761,6 +2837,7 @@ HUB_HTML = r"""<!DOCTYPE html>
         }
         if (p.status === 'done') txt = `✓ ${txt}`;
         else if (p.status === 'failed') txt = `✕ ${txt}`;
+        else if (p.status === 'manual') txt = `◌ ${txt}`;
         return `<button class="${cls.join(' ')}" aria-label="${esc(p.title)}" onclick="bridge.selectPhase('${k}','${esc(p.id)}')"><span>${esc(txt)}</span></button>`;
       }).join('');
 
@@ -2895,9 +2972,9 @@ HUB_HTML = r"""<!DOCTYPE html>
       }
 
       return `
-        <div class="glass-card">
+        <div class="glass-card${s.selected ? ' selected' : ''}" data-task-key="${k}">
           <div class="gc-top">
-            <div class="gc-info">
+            <div class="gc-info" style="cursor:pointer;" onclick="bridge.selectTask('${k}')">
               <div class="gc-title" aria-label="${esc(s.title)}">${esc(s.title)}</div>
               <div class="gc-meta">
                 <span class="g-chip">${esc(s.pbip_short)}</span>
@@ -2920,12 +2997,43 @@ HUB_HTML = r"""<!DOCTYPE html>
         </div>`;
     }
 
+    function renderTaskSwitcherHtml(list, isArch) {
+      if (isArch || !list || list.length <= 1) return '';
+      const pills = list.map(s => {
+        const k = esc(s.key);
+        let icon = '○';
+        let tone = 'pending';
+        if (s.status === 'failed' || s.has_failed_phase) {
+          icon = '✗'; tone = 'fail';
+        } else if (s.has_manual) {
+          icon = '◌'; tone = 'manual';
+        } else if (s.status === 'done') {
+          icon = '✓'; tone = 'done';
+        } else if (s.status === 'running') {
+          icon = '◐'; tone = 'run';
+        }
+        const label = s.title || s.item_id || s.key;
+        return `<button type="button" class="task-pill${s.selected ? ' active' : ''}" data-task-key="${k}" aria-label="${esc(label)}" onclick="bridge.selectTask('${k}')"><span class="tp-icon ${tone}">${icon}</span><span class="tp-label">${esc(label)}</span><span class="tp-time mono" data-timer="${k}">${esc(s.elapsed_str)}</span></button>`;
+      }).join('');
+      return `<div id="task-switcher" class="task-switcher">${pills}</div>`;
+    }
+
+    function footHintText(state) {
+      let base = 'Esc 隐藏至托盘 · 点击任务列表或阶段轨道可切换详情';
+      if (state.autoclose_remaining != null) {
+        const sec = Math.max(0, Math.ceil(state.autoclose_remaining));
+        base += ` · ${sec}s 后自动关闭`;
+      }
+      return base;
+    }
+
     function renderExpanded(state) {
       const shell = document.getElementById('shell');
       shell.className = 'shell';
       const isArch = state.active_tab === 'archive';
       const list = isArch ? state.archive_list : state.active_list;
       const isDark = state.theme === 'dark';
+      const switcherHtml = renderTaskSwitcherHtml(list, isArch);
 
       const bodyEl = document.getElementById('exp-list');
       const existingSearch = document.getElementById('arch-search');
@@ -2939,6 +3047,19 @@ HUB_HTML = r"""<!DOCTYPE html>
         if (tBtn) tBtn.innerHTML = ico(isDark ? 'sun' : 'moon');
         const archBtn = document.getElementById('arch-all-btn');
         if (archBtn) archBtn.style.display = state.can_archive_all ? 'inline-flex' : 'none';
+        const footHint = document.getElementById('gw-foot-hint');
+        if (footHint) footHint.textContent = footHintText(state);
+
+        const existingSwitcher = document.getElementById('task-switcher');
+        if (switcherHtml) {
+          if (existingSwitcher) {
+            existingSwitcher.outerHTML = switcherHtml;
+          } else {
+            bodyEl.insertAdjacentHTML('beforebegin', switcherHtml);
+          }
+        } else if (existingSwitcher) {
+          existingSwitcher.remove();
+        }
 
         if (isArch && !existingSearch) {
           const inp = document.createElement('input');
@@ -2985,10 +3106,11 @@ HUB_HTML = r"""<!DOCTYPE html>
         </div>
         <div class="gw-body">
           ${isArch ? `<input id="arch-search" class="search-input" placeholder="搜索历史任务编号或标题…" value="${esc(state.archive_query)}" oninput="bridge.setArchiveQuery(this.value)">` : ''}
+          ${switcherHtml}
           <div id="exp-list" style="display:flex;flex-direction:column;gap:11px;">${cardsHtml}</div>
         </div>
         <div class="gw-foot">
-          <span>Esc 隐藏至托盘 · 点击阶段轨道可切换详情</span>
+          <span id="gw-foot-hint">${esc(footHintText(state))}</span>
           <span class="resize-grip" onmousedown="startResize(event)">◢</span>
         </div>`;
       mountAquas(list, 'card');
@@ -3222,6 +3344,10 @@ class HubBridge(QObject):
         self.win.expanded_tasks[key] = not self.win.expanded_tasks.get(key, False)
         self.win._push_state_to_web()
 
+    @Slot(str)
+    def selectTask(self, key: str):
+        self.win.select_task(key)
+
     @Slot(str, str)
     def selectPhase(self, key: str, pid: str):
         self.win.expanded_tasks[key] = True
@@ -3389,6 +3515,10 @@ class WorkbenchHubWindow(QWidget):
         self._last_auto_phases: dict[str, str] = {}
         self.expanded_folders = {}
         self.expanded_steps = {}
+        self.selected_task_key: str | None = None
+        self._is_standby = bool(standby)
+        self._autoclose_seconds = resolve_autoclose_seconds()
+        self._autoclose_deadline: float | None = None
 
         self.sessions: dict[str, TaskSession] = {}
         self.session_order: list[str] = []
@@ -3790,6 +3920,65 @@ class WorkbenchHubWindow(QWidget):
         ]
         return recent[:1]
 
+    def select_task(self, key: str) -> bool:
+        """Select and highlight the active task in the multi-task capsule view."""
+        if not key:
+            return False
+        resolved = key if key in self.sessions else None
+        if resolved is None:
+            for cand_key, sess in self.sessions.items():
+                if sess.item_id == key:
+                    resolved = cand_key
+                    break
+        if resolved is None:
+            return False
+        sess = self.sessions[resolved]
+        self.selected_task_key = resolved
+        if sess.archived:
+            self.active_tab = "archive"
+        else:
+            self.active_tab = "active"
+            for other_key, other in self.sessions.items():
+                if not other.archived and other_key != resolved:
+                    self.expanded_tasks[other_key] = False
+        self.expanded_tasks[resolved] = True
+        self._push_state_to_web()
+        return True
+
+    def _refresh_autoclose(self, now_ts: float | None = None) -> bool:
+        """Arm/evaluate post-success auto-close (default 30s; PBI_CAPSULE_AUTOCLOSE=0 stays resident)."""
+        if getattr(self, "_is_standby", False) or getattr(self, "_autoclose_seconds", 0.0) <= 0:
+            self._autoclose_deadline = None
+            return False
+        candidates = [
+            s for s in self.sessions.values()
+            if not s.archived and not s.hidden and not s.is_replay
+        ]
+        if not candidates:
+            self._autoclose_deadline = None
+            return False
+        all_succeeded = all(
+            s.finished
+            and s.finished_ok is True
+            and s.status != "failed"
+            and not s.has_failed_phase()
+            for s in candidates
+        )
+        if not all_succeeded:
+            self._autoclose_deadline = None
+            return False
+        ref = time.time() if now_ts is None else float(now_ts)
+        if self._autoclose_deadline is None:
+            self._autoclose_deadline = ref + self._autoclose_seconds
+        return ref >= self._autoclose_deadline
+
+    def _autoclose_remaining(self, now_ts: float | None = None) -> float | None:
+        deadline = getattr(self, "_autoclose_deadline", None)
+        if deadline is None or getattr(self, "_autoclose_seconds", 0.0) <= 0:
+            return None
+        ref = time.time() if now_ts is None else float(now_ts)
+        return max(0.0, deadline - ref)
+
     def _apply_followed_event(self, ev: dict) -> bool:
         ev = unwrap_event(ev)
         if ev is None:
@@ -3802,16 +3991,34 @@ class WorkbenchHubWindow(QWidget):
             sess = TaskSession(key, item_id, workspace=workspace)
             self.sessions[key] = sess
             self.session_order.insert(0, key)
-            self.expanded_tasks[key] = True
+            self.expanded_tasks[key] = (self.selected_task_key is None)
+            if self.selected_task_key is None:
+                self.selected_task_key = key
         sess.apply_event(ev)
         return True
 
     def _drain_followers(self) -> bool:
         changed = False
         for follower in list(self.followers):
+            ws_default = str(follower.spec.get("workspace") or "")
+            for item_id, info in list(getattr(follower, "discovered_tasks", {}).items()):
+                ws = str((info or {}).get("workspace") or ws_default)
+                key = f"{Path(ws).name if ws else 'gateway'}::{item_id}"
+                if key not in self.sessions:
+                    sess = TaskSession(key, str(item_id), workspace=ws, title=str((info or {}).get("title") or ""))
+                    self.sessions[key] = sess
+                    self.session_order.append(key)
+                    if self.selected_task_key is None:
+                        self.selected_task_key = key
+                        self.expanded_tasks[key] = True
+                    else:
+                        self.expanded_tasks[key] = False
+                    changed = True
             for ev in follower.drain():
                 if self._apply_followed_event(ev):
                     changed = True
+        if changed:
+            self._refresh_autoclose()
         return changed
 
     def register_task(self, payload: dict):
@@ -3879,6 +4086,8 @@ class WorkbenchHubWindow(QWidget):
                 sess.active_elapsed = 0.0
                 sess.active_since = None
                 sess.elapsed = 0
+                sess.finished = False
+                sess.finished_ok = None
             sess.archived = False
             if not same_spool:
                 sess.status = "running"
@@ -3886,10 +4095,12 @@ class WorkbenchHubWindow(QWidget):
             self.session_order.insert(0, key)
             sess.poll_events()
 
+        self.selected_task_key = key
         self.expanded_tasks[key] = True
         eff_ws = sess.workspace or workspace
         self._remember_workspace(eff_ws)
         self._scan_workspace_history(eff_ws)
+        self._refresh_autoclose()
         self._push_state_to_web()
         sess._write_consumption_receipt(visible=self.isVisible())
 
@@ -3968,12 +4179,21 @@ class WorkbenchHubWindow(QWidget):
             sess = self.sessions[key]
             if sess.poll_events() or sess.pending_receipts:
                 dirty = True
+        self._refresh_autoclose()
         if dirty:
             self._push_state_to_web()
         for sess in self.sessions.values():
             sess._write_consumption_receipt(visible=self.isVisible())
 
     def _on_tick(self):
+        if self._refresh_autoclose():
+            self.tick_timer.stop()
+            self.poll_timer.stop()
+            self.close()
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+            return
         timers = {}
         for sess in self.sessions.values():
             if not sess.is_replay and sess.is_timer_running():
@@ -3981,6 +4201,8 @@ class WorkbenchHubWindow(QWidget):
                 timers[sess.key] = _fmt_elapsed(sess.elapsed)
         if timers and self.isVisible() and self._page_ready:
             self.web.page().runJavaScript(f"window.updateTimers({json.dumps(timers)})")
+        elif self._autoclose_deadline is not None and self.isVisible() and self._page_ready:
+            self._push_state_to_web()
 
     def _toggle_collapse(self):
         if not self.collapsed:
@@ -4118,6 +4340,7 @@ class WorkbenchHubWindow(QWidget):
 
         done_steps = sum(1 for st in s.steps_by_id.values() if st["status"] == "done")
         has_failed_phase = s.has_failed_phase()
+        has_manual = any(ph.get("status") == "manual" for ph in s.phases.values())
         awaiting_plan_confirmation = s.is_awaiting_plan_confirmation()
         checklist_info = s.build_checklist()
         return {
@@ -4136,10 +4359,12 @@ class WorkbenchHubWindow(QWidget):
             "spec_status": s.spec_status,
             "pending_decisions_count": len(s.pending_decisions),
             "has_failed_phase": has_failed_phase,
+            "has_manual": has_manual,
             "awaiting_plan_confirmation": awaiting_plan_confirmation,
             "needs_attention": (
                 awaiting_plan_confirmation
                 or has_failed_phase
+                or has_manual
                 or s.status in ("failed", "paused", "review")
             ),
             "current_text": s.current_text,
@@ -4150,6 +4375,7 @@ class WorkbenchHubWindow(QWidget):
             "active_step": checklist_info["active_step"],
             "elapsed_str": _fmt_elapsed(s.elapsed),
             "timer_running": (not s.is_replay and s.is_timer_running()),
+            "selected": (s.key == getattr(self, "selected_task_key", None)),
             "expanded": bool(self.expanded_tasks.get(s.key, False)),
             "selected_phase": sel_pid,
             "done_steps": done_steps,
@@ -4169,6 +4395,10 @@ class WorkbenchHubWindow(QWidget):
         arch_list = [s for s in all_vis if s.archived and match(s)]
         q = self.archive_query.strip().lower()
         arch_filtered = [s for s in arch_list if not q or q in s.item_id.lower() or q in s.title.lower()]
+        visible_keys = {s.key for s in (arch_filtered if self.active_tab == "archive" else active_list)}
+        if self.selected_task_key not in visible_keys:
+            fallback_list = arch_filtered if self.active_tab == "archive" else active_list
+            self.selected_task_key = fallback_list[0].key if fallback_list else None
         live = self._live_sessions()
         collapsed_shown = self._collapsed_sessions()
         edge_shown = self._edge_sessions()
@@ -4178,6 +4408,8 @@ class WorkbenchHubWindow(QWidget):
             "edge_dock": self.edge_dock,
             "collapsed": self.collapsed,
             "active_tab": self.active_tab,
+            "selected_task_key": self.selected_task_key,
+            "autoclose_remaining": self._autoclose_remaining(),
             "project_filter": self.project_filter,
             "project_filter_label": "全部项目" if self.project_filter == "ALL" else self.project_filter.replace(".pbip", ""),
             "archive_query": self.archive_query,

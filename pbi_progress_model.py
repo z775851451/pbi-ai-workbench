@@ -1544,12 +1544,15 @@ class GatewayEventFollower:
         listing = self._http_get_json(f"{base}/v1/tasks?{qs}")
         if not isinstance(listing, dict) or not listing.get("ok"):
             return []
+        tasks_list = [
+            task_info for task_info in (listing.get("tasks") or [])
+            if isinstance(task_info, dict) and task_info.get("item")
+        ]
+        for task_info in tasks_list:
+            self.discovered_tasks[task_info["item"]] = task_info
         emitted = []
-        for task_info in listing.get("tasks") or []:
-            item_id = task_info.get("item")
-            if not item_id:
-                continue
-            self.discovered_tasks[item_id] = task_info
+        for task_info in tasks_list:
+            item_id = task_info["item"]
             since = self._cursors.get(item_id, 0)
             ev_url = (
                 f"{base}/v1/tasks/{urllib.parse.quote(str(item_id))}/events"
@@ -1830,4 +1833,334 @@ class GatewayEventFollower:
         finally:
             self.stop()
         return count
+
+
+# ---------------------------------------------------------------------------
+# M5b: Capsule v2 Multi-Task View & Auto-Close Policy (UI-free)
+# ---------------------------------------------------------------------------
+
+DEFAULT_AUTOCLOSE_SECONDS = 30.0
+
+
+def resolve_autoclose_seconds(env=None, *, default=DEFAULT_AUTOCLOSE_SECONDS):
+    """Parse ``PBI_CAPSULE_AUTOCLOSE`` (default 30s on success; ``0`` = persistent)."""
+    mapping = os.environ if env is None else env
+    raw = mapping.get("PBI_CAPSULE_AUTOCLOSE")
+    if raw is None or not str(raw).strip():
+        return float(default)
+    text = str(raw).strip().lower()
+    if text in ("0", "0.0", "false", "off", "no", "never"):
+        return 0.0
+    try:
+        value = float(text)
+    except ValueError:
+        return float(default)
+    return value if value > 0 else 0.0
+
+
+def _task_key_for_event(event, fallback_key=None):
+    if not isinstance(event, dict):
+        return fallback_key or "default"
+    item = str(event.get("item") or "").strip()
+    task_id = str(event.get("task_id") or "").strip()
+    workspace = str(event.get("workspace") or "").strip()
+    if item and workspace:
+        return f"{Path(workspace).name}::{item}"
+    if item:
+        return item
+    if task_id:
+        return task_id
+    return fallback_key or "default"
+
+
+class MultiTaskCapsuleModel:
+    """UI-free Capsule v2 multi-task view model (M5b).
+
+    Holds multiple tasks from an M4 Agent Gateway on one screen:
+    - Maintains deterministic ``task_order`` and highlighted ``active_task_key``
+    - Click-to-switch via ``select_task(key_or_item)`` / ``handle_row_click("task:<key>")``
+    - Preserves capsule invariants per task:
+      * ``phase_manual`` renders ``◌`` (tone ``manual``), never green ``✓``
+      * ``task_finished`` freezes elapsed time
+      * Success defaults to 30s auto-close (``PBI_CAPSULE_AUTOCLOSE=0`` stays resident)
+    """
+
+    def __init__(self, *, autoclose_seconds=None, env=None):
+        self.tasks = {}          # key -> CapsuleModel
+        self.task_order = []     # list[str]
+        self.task_meta = {}      # key -> {"workspace": ..., "item": ..., "task_id": ...}
+        self.active_task_key = None
+        self.autoclose_seconds = (
+            resolve_autoclose_seconds(env)
+            if autoclose_seconds is None
+            else max(0.0, float(autoclose_seconds))
+        )
+        self.autoclose_deadline = None
+        self.dirty = True
+
+    def _find_key(self, key_or_id):
+        if not key_or_id:
+            return None
+        target = str(key_or_id)
+        if target in self.tasks:
+            return target
+        for key in self.task_order:
+            model = self.tasks[key]
+            meta = self.task_meta.get(key) or {}
+            if target in (model.item_id, model.task_id, meta.get("item"), meta.get("task_id")):
+                return key
+        return None
+
+    def _ensure_task(self, key, *, item_id="", workspace="", task_id="", title=""):
+        existing = self._find_key(key)
+        if existing is None and item_id:
+            # Reuse an existing single-item key if workspace was learned later
+            existing = self._find_key(item_id)
+        if existing is not None:
+            meta = self.task_meta.setdefault(existing, {})
+            if workspace and not meta.get("workspace"):
+                meta["workspace"] = workspace
+            if item_id and not meta.get("item"):
+                meta["item"] = item_id
+            if task_id and not meta.get("task_id"):
+                meta["task_id"] = task_id
+            model = self.tasks[existing]
+            if item_id and not model.item_id:
+                model.item_id = item_id
+            if task_id and not model.task_id:
+                model.task_id = task_id
+            if title and not model.item_title:
+                model.item_title = title
+            return existing
+
+        model = CapsuleModel()
+        if item_id:
+            model.item_id = item_id
+        if task_id:
+            model.task_id = task_id
+        if title:
+            model.item_title = title
+        self.tasks[key] = model
+        self.task_order.append(key)
+        self.task_meta[key] = {
+            "workspace": workspace,
+            "item": item_id,
+            "task_id": task_id,
+        }
+        if self.active_task_key is None:
+            self.active_task_key = key
+        return key
+
+    def register_gateway_tasks(self, tasks_list, *, workspace=None):
+        """Pre-register tasks discovered from ``GET /v1/tasks``."""
+        ws_str = str(workspace) if workspace else ""
+        keys = []
+        for entry in tasks_list or ():
+            if not isinstance(entry, dict):
+                continue
+            item_id = str(entry.get("item") or "").strip()
+            task_id = str(entry.get("task_id") or "").strip()
+            title = str(entry.get("title") or "").strip()
+            if not item_id and not task_id:
+                continue
+            raw_key = f"{Path(ws_str).name}::{item_id}" if (ws_str and item_id) else (item_id or task_id)
+            key = self._ensure_task(
+                raw_key,
+                item_id=item_id,
+                workspace=ws_str,
+                task_id=task_id,
+                title=title,
+            )
+            keys.append(key)
+        self.dirty = True
+        return keys
+
+    def select_task(self, key_or_id):
+        """Switch the highlighted active task by key, item_id, or task_id."""
+        resolved = self._find_key(key_or_id)
+        if resolved is None:
+            return False
+        self.active_task_key = resolved
+        self.dirty = True
+        return True
+
+    def active_model(self):
+        if self.active_task_key and self.active_task_key in self.tasks:
+            return self.tasks[self.active_task_key]
+        if self.task_order:
+            self.active_task_key = self.task_order[0]
+            return self.tasks[self.active_task_key]
+        return None
+
+    def _update_autoclose(self, now_ts=None):
+        if self.autoclose_seconds <= 0 or not self.task_order:
+            self.autoclose_deadline = None
+            return
+        all_succeeded = all(
+            self.tasks[k].finished and self.tasks[k].ok is True
+            for k in self.task_order
+        )
+        if all_succeeded:
+            if self.autoclose_deadline is None:
+                ref = time.time() if now_ts is None else float(now_ts)
+                self.autoclose_deadline = ref + self.autoclose_seconds
+        else:
+            self.autoclose_deadline = None
+
+    def should_autoclose(self, now_ts=None):
+        """Return True once the post-success auto-close countdown has elapsed."""
+        if self.autoclose_seconds <= 0 or self.autoclose_deadline is None:
+            return False
+        ref = time.time() if now_ts is None else float(now_ts)
+        return ref >= self.autoclose_deadline
+
+    def autoclose_remaining(self, now_ts=None):
+        """Return remaining seconds until auto-close, or None if not armed."""
+        if self.autoclose_seconds <= 0 or self.autoclose_deadline is None:
+            return None
+        ref = time.time() if now_ts is None else float(now_ts)
+        return max(0.0, self.autoclose_deadline - ref)
+
+    def apply(self, event, *, task_key=None, now_ts=None):
+        """Apply one raw, enveloped, or gateway event to its task model."""
+        unwrapped = unwrap_event(event)
+        if unwrapped is None:
+            return None
+        raw_key = task_key or _task_key_for_event(unwrapped, fallback_key=self.active_task_key)
+        key = self._ensure_task(
+            raw_key,
+            item_id=str(unwrapped.get("item") or ""),
+            workspace=str(unwrapped.get("workspace") or ""),
+            task_id=str(unwrapped.get("task_id") or ""),
+            title=str(unwrapped.get("title") or ""),
+        )
+        self.tasks[key].apply(unwrapped)
+        self._update_autoclose(now_ts=now_ts)
+        self.dirty = True
+        return key
+
+    def apply_many(self, events, *, now_ts=None):
+        for ev in events or ():
+            self.apply(ev, now_ts=now_ts)
+        return self
+
+    def follow(self, follower, *, timeout=5.0, stop_when_all_finished=True):
+        """Drain a ``GatewayEventFollower`` into this multi-task model."""
+        follower.start()
+        deadline = time.monotonic() + float(timeout)
+        count = 0
+        try:
+            while time.monotonic() < deadline:
+                if follower.discovered_tasks:
+                    self.register_gateway_tasks(
+                        list(follower.discovered_tasks.values()),
+                        workspace=follower.spec.get("workspace"),
+                    )
+                for ev in follower.drain():
+                    self.apply(ev)
+                    count += 1
+                if follower.finished and follower.events.empty():
+                    break
+                if (
+                    stop_when_all_finished
+                    and self.task_order
+                    and all(self.tasks[k].finished for k in self.task_order)
+                    and follower.events.empty()
+                ):
+                    break
+                time.sleep(0.02)
+            for ev in follower.drain():
+                self.apply(ev)
+                count += 1
+        finally:
+            follower.stop()
+        return count
+
+    def _task_status_summary(self, model):
+        has_manual = any(
+            entry.get("state") == "manual" for entry in model.phases.values()
+        )
+        has_failed = any(
+            entry.get("state") == "fail" for entry in model.phases.values()
+        )
+        has_running = any(
+            entry.get("state") == "running" for entry in model.phases.values()
+        )
+        if (model.finished and model.ok is False) or has_failed:
+            return "fail", "✗", "fail", has_manual
+        # phase_manual MUST draw ◌ (manual tone) and NEVER green ✓
+        if has_manual:
+            return "manual", "◌", "manual", True
+        if model.finished and model.ok is True:
+            return "done", "✓", "done", False
+        if has_running:
+            return "running", "◐", "run", False
+        return "pending", "○", "pending", False
+
+    def task_list_items(self):
+        """Return ordered multi-task list items for the same-screen switcher."""
+        items = []
+        for key in self.task_order:
+            model = self.tasks[key]
+            status, icon, tone, has_manual = self._task_status_summary(model)
+            selected = key == self.active_task_key
+            items.append({
+                "key": key,
+                "item_id": model.item_id,
+                "task_id": model.task_id,
+                "title": model.task_title(),
+                "status": status,
+                "icon": icon,
+                "tone": tone,
+                "selected": selected,
+                "highlighted": selected,
+                "finished": model.finished,
+                "ok": model.ok,
+                "has_manual": has_manual,
+                "elapsed": model.elapsed(),
+                "elapsed_text": model.elapsed_text(),
+                "progress": model.progress(),
+                "status_line": model.status_line(),
+            })
+        return items
+
+    def rows(self, *, include_task_list=None):
+        """Render cycle-free rows: multi-task switcher rows + active task detail rows."""
+        show_list = (len(self.task_order) > 1) if include_task_list is None else bool(include_task_list)
+        out = []
+        if show_list:
+            for item in self.task_list_items():
+                out.append({
+                    "kind": "task",
+                    "id": "task:" + item["key"],
+                    "task_key": item["key"],
+                    "level": 0,
+                    "glyph": "▶" if item["selected"] else "·",
+                    "icon": item["icon"],
+                    "label": item["title"],
+                    "value": item["elapsed_text"],
+                    "tone": item["tone"],
+                    "selected": item["selected"],
+                    "highlighted": item["highlighted"],
+                    "expandable": False,
+                    "expanded": False,
+                })
+        active = self.active_model()
+        if active is not None:
+            out.extend(active.rows())
+        return out
+
+    def handle_row_click(self, row_id):
+        """Handle click on either a task switcher row (``task:<key>``) or an active phase/node row."""
+        if not row_id:
+            return False
+        if row_id.startswith("task:"):
+            return self.select_task(row_id[len("task:"):])
+        active = self.active_model()
+        if active is None:
+            return False
+        active.toggle_node(row_id)
+        self.dirty = True
+        return True
+
 
