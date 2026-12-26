@@ -4964,7 +4964,8 @@ def _gateway_command(args):
     if action == "serve":
         host = getattr(args, "host", "127.0.0.1")
         port = int(getattr(args, "port", 8765))
-        server = _core_create_http_server(gw, host=host, port=port)
+        allow_remote = bool(getattr(args, "allow_remote", False))
+        server = _core_create_http_server(gw, host=host, port=port, allow_remote=allow_remote)
         actual_host, actual_port = server.server_address
         print(json.dumps({
             "ok": True,
@@ -6213,6 +6214,8 @@ def main():
     gw_serve = gw_sub.add_parser("serve", help="Run loopback HTTP + SSE gateway server.")
     gw_serve.add_argument("--host", default="127.0.0.1")
     gw_serve.add_argument("--port", type=int, default=8765)
+    gw_serve.add_argument("--allow-remote", action="store_true",
+                          help="Explicitly allow binding to non-loopback host addresses.")
 
     args = parser.parse_args()
     if getattr(args, "engine", "v1") == "v2":

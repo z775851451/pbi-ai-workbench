@@ -33,7 +33,30 @@ GATEWAY_PROTOCOL = "pbi-workbench.gateway/v1"
 GATEWAY_TASK_SCHEMA = "pbi-workbench.gateway.task/v1"
 GATEWAY_TASK_FILENAME = "gateway-task.json"
 
+MAX_HTTP_BODY_BYTES = 10 * 1024 * 1024  # 10 MiB safety cap for local HTTP requests
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+_SAFE_EVIDENCE_KIND_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 ITEM_ID_RE = re.compile(r"^(REQ|CHG|BUG|REC)-[0-9]{3,}$")
+
+
+class _PayloadTooLargeError(ValueError):
+    """Raised when an HTTP request body exceeds the configured byte limit."""
+
+
+class _BadContentLengthError(ValueError):
+    """Raised when an HTTP Content-Length header is negative or non-integer."""
+
+
+def _is_loopback_host(host):
+    if not isinstance(host, str):
+        return False
+    norm = host.strip().lower().strip("[]")
+    if norm in LOOPBACK_HOSTS:
+        return True
+    if norm.startswith("127."):
+        parts = norm.split(".")
+        return len(parts) == 4 and all(p.isdigit() and 0 <= int(p) <= 255 for p in parts)
+    return False
 
 GATEWAY_METHODS = (
     "gateway.ping",
@@ -105,7 +128,7 @@ def validate_task_request(request, *, enforce_allowed_agents=False):
         return {"ok": False, "errors": ["request must be a JSON object"]}
 
     workspace = request.get("workspace")
-    if not workspace or not isinstance(workspace, (str, Path)):
+    if not isinstance(workspace, (str, Path)) or not str(workspace).strip():
         errors.append("workspace is required")
 
     item = request.get("item")
@@ -132,22 +155,50 @@ def validate_task_request(request, *, enforce_allowed_agents=False):
     if not isinstance(execute, bool):
         errors.append("execute must be a boolean")
 
-    if execute and workspace and isinstance(workspace, (str, Path)):
+    if "max_rounds" in request and request["max_rounds"] is not None:
+        mr = request["max_rounds"]
+        if isinstance(mr, bool) or not isinstance(mr, int) or mr < 1:
+            errors.append("max_rounds must be a positive integer")
+
+    if "round_inputs" in request and request["round_inputs"] is not None:
+        ri = request["round_inputs"]
+        if not isinstance(ri, dict):
+            errors.append("round_inputs must be an object mapping round number to path")
+        else:
+            for rk, rv in ri.items():
+                try:
+                    rk_int = int(rk)
+                    if isinstance(rk, bool) or rk_int < 1:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    errors.append("round_inputs key %r must be a positive integer" % (rk,))
+                if not isinstance(rv, (str, Path)) or not str(rv).strip():
+                    errors.append("round_inputs[%r] must be a non-empty path" % (rk,))
+
+    req_ev = request.get("required_evidence")
+    if req_ev is not None:
+        if not isinstance(req_ev, list) or not all(
+            isinstance(k, str) and _SAFE_EVIDENCE_KIND_RE.fullmatch(k) for k in req_ev
+        ):
+            errors.append("required_evidence must be a list of valid evidence kind names")
+
+    if execute and isinstance(workspace, (str, Path)) and str(workspace).strip():
         ws_path = Path(workspace)
         has_workspace_cfg = (ws_path / "workspace.json").is_file()
         if not has_workspace_cfg:
-            if not request.get("project"):
+            if not isinstance(request.get("project"), (str, Path)) or not str(request.get("project")).strip():
                 errors.append("project is required when workspace is not yet initialized")
-            if not request.get("materials"):
+            if not isinstance(request.get("materials"), (str, Path)) or not str(request.get("materials")).strip():
                 errors.append("materials is required when workspace is not yet initialized")
         for field in ("actual", "baseline", "scope"):
-            if not request.get(field):
+            val = request.get(field)
+            if not isinstance(val, (str, Path)) or not str(val).strip():
                 errors.append("%s is required when execute=true" % field)
         keys = request.get("keys")
         metrics = request.get("metrics")
-        if not isinstance(keys, list) or not keys:
+        if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and k.strip() for k in keys):
             errors.append("keys must be a non-empty list when execute=true")
-        if not isinstance(metrics, list) or not metrics:
+        if not isinstance(metrics, list) or not metrics or not all(isinstance(m, str) and m.strip() for m in metrics):
             errors.append("metrics must be a non-empty list when execute=true")
 
     actor = request.get("actor")
@@ -303,35 +354,44 @@ class AgentGateway:
                 "event": formatted,
             })
             if on_event is not None:
-                on_event(formatted, seq)
+                try:
+                    on_event(formatted, seq)
+                except Exception:
+                    pass
 
+        bundle = {"manifest": None, "gate": None}
         try:
-            if self._runner is None:
-                raise RuntimeError("No task runner configured on AgentGateway.")
-            run_result = self._runner(spec, _handle_event)
-            if not isinstance(run_result, dict):
-                run_result = {"ok": bool(run_result)}
-            ok = bool(run_result.get("ok"))
-            record["status"] = "succeeded" if ok else "failed"
-            record["finished_at"] = _now()
-            record["result"] = run_result
-            record["error"] = None if ok else (
-                run_result.get("detail") or run_result.get("reason") or "task_failed"
-            )
-        except Exception as exc:
-            run_result = {"ok": False, "reason": str(exc)}
-            record["status"] = "failed"
-            record["finished_at"] = _now()
-            record["result"] = run_result
-            record["error"] = str(exc)
+            try:
+                if self._runner is None:
+                    raise RuntimeError("No task runner configured on AgentGateway.")
+                run_result = self._runner(spec, _handle_event)
+                if not isinstance(run_result, dict):
+                    run_result = {"ok": bool(run_result)}
+                ok = bool(run_result.get("ok"))
+                record["status"] = "succeeded" if ok else "failed"
+                record["finished_at"] = _now()
+                record["result"] = run_result
+                record["error"] = None if ok else (
+                    run_result.get("detail") or run_result.get("reason") or "task_failed"
+                )
+            except Exception as exc:
+                run_result = {"ok": False, "reason": str(exc)}
+                record["status"] = "failed"
+                record["finished_at"] = _now()
+                record["result"] = run_result
+                record["error"] = str(exc)
+
+            # Persist terminal status + M3 evidence/gate BEFORE broadcasting EOF sentinel,
+            # so subscribers calling get_result() immediately after EOF see durable state.
+            bundle = load_evidence_bundle(folder)
+            record["events_count"] = len(emitted) or len(self._read_disk_events(folder))
+            record["evidence_manifest"] = bundle["manifest"]
+            record["gate"] = bundle["gate"]
+            self._write_task_record(folder, record)
         finally:
             self._broadcast(spec["workspace"], spec["item"], None)
-
-        bundle = load_evidence_bundle(folder)
-        record["events_count"] = len(emitted) or len(self._read_disk_events(folder))
-        record["evidence_manifest"] = bundle["manifest"]
-        record["gate"] = bundle["gate"]
-        self._write_task_record(folder, record)
+            with self._lock:
+                self._threads.pop(spec["task_id"], None)
 
         return {
             "ok": record["status"] == "succeeded",
@@ -679,7 +739,8 @@ class AgentGateway:
                 "error": {"code": -32600, "message": "Invalid Request"},
             }
         method = request["method"]
-        params = request.get("params") or {}
+        raw_params = request.get("params")
+        params = {} if raw_params is None else raw_params
         if not isinstance(params, dict):
             return {
                 "jsonrpc": "2.0",
@@ -732,6 +793,12 @@ class AgentGateway:
                 "id": req_id,
                 "error": {"code": -32602, "message": "Missing required parameter: %s" % exc},
             }
+        except TypeError as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32602, "message": "Invalid parameter type: %s" % exc},
+            }
         except (OSError, ValueError) as exc:
             return {
                 "jsonrpc": "2.0",
@@ -742,14 +809,22 @@ class AgentGateway:
     def serve_stdio(self, stdin, stdout):
         """Serve NDJSON JSON-RPC requests over stdin/stdout with live event notifications."""
         write_lock = threading.Lock()
+        broken = threading.Event()
 
         def _write_line(obj):
+            if broken.is_set():
+                return
             line = json.dumps(obj, ensure_ascii=False) + "\n"
             with write_lock:
-                stdout.write(line)
-                stdout.flush()
+                try:
+                    stdout.write(line)
+                    stdout.flush()
+                except (BrokenPipeError, ValueError, OSError):
+                    broken.set()
 
         for raw_line in stdin:
+            if broken.is_set():
+                break
             text = raw_line.strip()
             if not text:
                 continue
@@ -780,8 +855,21 @@ class AgentGateway:
 # Stdlib local HTTP + SSE transport (loopback-only by default)
 # ---------------------------------------------------------------------------
 
-def create_http_server(gateway, host="127.0.0.1", port=0):
+def create_http_server(
+    gateway,
+    host="127.0.0.1",
+    port=0,
+    *,
+    max_body_bytes=MAX_HTTP_BODY_BYTES,
+    allow_remote=False,
+):
     """Create a ThreadingHTTPServer exposing the M4 Agent Gateway over HTTP + SSE."""
+    if not allow_remote and not _is_loopback_host(host):
+        raise ValueError(
+            "Refusing to bind unauthenticated gateway to non-loopback host %r "
+            "(pass allow_remote=True to override)" % (host,)
+        )
+    body_limit = max(1, int(max_body_bytes))
 
     class GatewayHTTPHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -795,10 +883,26 @@ def create_http_server(gateway, host="127.0.0.1", port=0):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
 
         def _read_json_body(self):
-            length = int(self.headers.get("Content-Length") or "0")
+            raw_len = self.headers.get("Content-Length")
+            if raw_len is None or not str(raw_len).strip():
+                length = 0
+            else:
+                try:
+                    length = int(str(raw_len).strip())
+                except ValueError as exc:
+                    raise _BadContentLengthError("Invalid Content-Length header") from exc
+            if length < 0:
+                raise _BadContentLengthError("Content-Length must be non-negative")
+            if length > body_limit:
+                raise _PayloadTooLargeError(
+                    "Request body exceeds limit (%d > %d bytes)" % (length, body_limit)
+                )
             raw = self.rfile.read(length) if length > 0 else b"{}"
             return json.loads(raw.decode("utf-8"))
 
@@ -838,7 +942,7 @@ def create_http_server(gateway, host="127.0.0.1", port=0):
                         return
 
                     if len(parts) == 4 and parts[3] == "events":
-                        since_seq = int((query.get("since") or ["0"])[0])
+                        since_seq = max(0, int((query.get("since") or ["0"])[0]))
                         use_env = (query.get("envelope") or ["0"])[0] in ("1", "true", "yes")
                         stream_sse = (query.get("stream") or ["0"])[0] in ("1", "true", "yes")
                         if not stream_sse:
@@ -860,7 +964,7 @@ def create_http_server(gateway, host="127.0.0.1", port=0):
                         )
                         self._send_json(code, res)
                         return
-                except ValueError as exc:
+                except (ValueError, TypeError) as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
                     return
 
@@ -869,8 +973,9 @@ def create_http_server(gateway, host="127.0.0.1", port=0):
         def _handle_sse_events(self, workspace, item, since_seq, use_env):
             sub_q = gateway.subscribe(workspace, item)
             try:
+                start_seq = max(0, int(since_seq or 0))
                 snapshot = gateway.get_events(
-                    workspace, item, since_seq=since_seq, envelope=use_env,
+                    workspace, item, since_seq=start_seq, envelope=use_env,
                 )
                 if not snapshot.get("ok"):
                     self._send_json(404, snapshot)
@@ -881,26 +986,33 @@ def create_http_server(gateway, host="127.0.0.1", port=0):
                 self.send_header("Connection", "close")
                 self.end_headers()
 
-                last_seq = since_seq - 1
-                finished = False
-                for idx, ev in enumerate(snapshot["events"], start=since_seq):
-                    kind = ev.get("type") if use_env else ev.get("event", "message")
+                def _write_sse_frame(seq_id, event_name, payload):
+                    safe_event = str(event_name or "message").replace("\r", "").replace("\n", "")
                     frame = "id: %d\nevent: %s\ndata: %s\n\n" % (
-                        idx, kind, json.dumps(ev, ensure_ascii=False),
+                        seq_id, safe_event, json.dumps(payload, ensure_ascii=False),
                     )
                     self.wfile.write(frame.encode("utf-8"))
                     self.wfile.flush()
+
+                base_seq = int(snapshot.get("since_seq", start_seq))
+                last_seq = base_seq - 1
+                finished = False
+                for idx, ev in enumerate(snapshot["events"], start=base_seq):
+                    kind = ev.get("type") if use_env else ev.get("event", "message")
+                    _write_sse_frame(idx, kind, ev)
                     last_seq = idx
                     if kind == "task_finished":
                         finished = True
 
-                # If the task is still running, forward live events until completion.
+                # If the task is queued or running, forward live events until completion.
                 if not finished:
                     status = gateway.get_result(workspace, item).get("status")
-                    while status == "running":
+                    while status in ("queued", "running"):
                         try:
                             msg = sub_q.get(timeout=5.0)
                         except queue.Empty:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
                             status = gateway.get_result(workspace, item).get("status")
                             continue
                         if msg is None:
@@ -912,14 +1024,12 @@ def create_http_server(gateway, host="127.0.0.1", port=0):
                         if use_env and "payload" not in ev:
                             ev = format_event(ev, seq=seq, task_id=msg.get("task_id"), use_envelope=True)
                         kind = ev.get("type") if use_env else ev.get("event", "message")
-                        frame = "id: %d\nevent: %s\ndata: %s\n\n" % (
-                            seq, kind, json.dumps(ev, ensure_ascii=False),
-                        )
-                        self.wfile.write(frame.encode("utf-8"))
-                        self.wfile.flush()
+                        _write_sse_frame(seq, kind, ev)
                         last_seq = seq
                         if kind == "task_finished":
                             break
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                return
             finally:
                 gateway.unsubscribe(workspace, item, sub_q)
 
@@ -928,6 +1038,12 @@ def create_http_server(gateway, host="127.0.0.1", port=0):
             path = parsed.path.rstrip("/") or "/"
             try:
                 body = self._read_json_body()
+            except _PayloadTooLargeError as exc:
+                self._send_json(413, {"ok": False, "error": "payload_too_large", "detail": str(exc)})
+                return
+            except _BadContentLengthError as exc:
+                self._send_json(400, {"ok": False, "error": "invalid_content_length", "detail": str(exc)})
+                return
             except ValueError as exc:
                 self._send_json(400, {"ok": False, "error": "invalid_json", "detail": str(exc)})
                 return

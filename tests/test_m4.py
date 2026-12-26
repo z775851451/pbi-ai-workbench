@@ -531,3 +531,84 @@ def test_gateway_http_live_sse_streams_inflight_async_task(tmp_path):
         server.server_close()
         thread.join(timeout=5)
 
+
+def test_gateway_http_hardening_loopback_body_limit_and_negative_since(tmp_path):
+    """M4 hardening: refuse remote bind by default, enforce body cap (413), clamp negative SSE since."""
+    env = _make_gateway_env(tmp_path)
+    gw = pbi.create_agent_gateway()
+
+    # 1) Refuses non-loopback host unless allow_remote=True
+    with pytest.raises(ValueError, match="non-loopback"):
+        core_gateway.create_http_server(gw, host="0.0.0.0", port=0)
+
+    # 2) Enforces max_body_bytes with HTTP 413 and clamps negative SSE since to 0
+    assert gw.submit_task(_base_request(env, item="REC-430"))["ok"] is True
+    server = core_gateway.create_http_server(gw, host="127.0.0.1", port=0, max_body_bytes=64)
+    host, port = server.server_address
+    base = f"http://{host}:{port}"
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        status, err = _http_json(
+            f"{base}/v1/tasks",
+            method="POST",
+            body={"workspace": str(env["workspace"]), "item": "REC-431", "padding": "x" * 200},
+        )
+        assert status == 413 and err["error"] == "payload_too_large"
+
+        ws_q = urllib.parse.urlencode({"workspace": str(env["workspace"])})
+        with urllib.request.urlopen(
+            f"{base}/v1/tasks/REC-430/events?{ws_q}&since=-5&stream=1", timeout=15,
+        ) as sse:
+            raw_sse = sse.read().decode("utf-8")
+        assert "id: 0\n" in raw_sse
+        assert "id: -" not in raw_sse
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_gateway_rpc_param_validation_and_eof_persistence_order(tmp_path):
+    """M4 hardening: reject non-dict params/type errors cleanly; persist terminal state before EOF sentinel."""
+    env = _make_gateway_env(tmp_path)
+    gw = pbi.create_agent_gateway()
+
+    # Non-dict params (empty list) must return -32602 rather than silently coercing to {}
+    resp_list = gw.handle_rpc({"jsonrpc": "2.0", "id": 1, "method": "task.list", "params": []})
+    assert resp_list["error"]["code"] == -32602
+
+    # Wrong parameter types must return -32602 instead of raising unhandled TypeError
+    resp_type = gw.handle_rpc({
+        "jsonrpc": "2.0", "id": 2, "method": "task.result",
+        "params": {"workspace": 12345, "item": "REC-432"},
+    })
+    assert resp_type["error"]["code"] == -32602
+
+    # Invalid max_rounds / round_inputs caught by validate_task_request
+    bad_req = _base_request(env, item="REC-432", max_rounds=0, round_inputs={"bad": ""})
+    val = core_gateway.validate_task_request(bad_req)
+    assert val["ok"] is False
+    assert any("max_rounds" in e for e in val["errors"])
+    assert any("round_inputs" in e for e in val["errors"])
+
+    # Terminal gateway-task.json MUST already be persisted when subscriber observes None EOF sentinel
+    sub_q = gw.subscribe(env["workspace"], "REC-433")
+    started = gw.submit_task(
+        _base_request(env, item="REC-433", async_mode=True),
+        on_event=lambda ev, seq: (_ for _ in ()).throw(RuntimeError("noisy callback")),
+    )
+    assert started["ok"] is True
+    while True:
+        msg = sub_q.get(timeout=15)
+        if msg is None:
+            break
+    gw.unsubscribe(env["workspace"], "REC-433", sub_q)
+
+    # Immediately after EOF (without wait_task), durable status and gate must already be on disk
+    immediate = gw.get_result(env["workspace"], "REC-433")
+    assert immediate["status"] == "succeeded"
+    assert immediate["gate"]["passed"] is True
+    gw.wait_task(started["task_id"], timeout=15)
+    assert started["task_id"] not in gw._threads
+
