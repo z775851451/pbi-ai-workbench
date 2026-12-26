@@ -413,3 +413,50 @@ def test_capsule_qt_m5b_runtime_when_pyside6_available(monkeypatch):
     host._autoclose_seconds = pm.resolve_autoclose_seconds({"PBI_CAPSULE_AUTOCLOSE": "0"})
     assert host._refresh_autoclose(now_ts=500.0) is False
     assert host._autoclose_deadline is None
+
+
+def test_multitask_same_item_id_across_distinct_workspaces_stays_isolated():
+    """M5b hardening: same item_id in two different workspaces must not merge into one task."""
+    multi = pm.MultiTaskCapsuleModel(env={})
+    multi.apply({
+        "event": "task_started", "workspace": "/tmp/ws-alpha",
+        "item": "REQ-100", "title": "Alpha 任务",
+    }, now_ts=10.0)
+    multi.apply({
+        "event": "task_started", "workspace": "/tmp/ws-beta",
+        "item": "REQ-100", "title": "Beta 任务",
+    }, now_ts=11.0)
+    multi.apply({
+        "event": "phase_done", "workspace": "/tmp/ws-alpha", "item": "REQ-100", "phase": "model",
+    }, now_ts=12.0)
+    multi.apply({
+        "event": "phase_failed", "workspace": "/tmp/ws-beta", "item": "REQ-100", "phase": "check",
+    }, now_ts=13.0)
+
+    items = multi.task_list_items()
+    assert len(items) == 2
+    by_key = {it["key"]: it for it in items}
+    assert set(by_key.keys()) == {"ws-alpha::REQ-100", "ws-beta::REQ-100"}
+    assert by_key["ws-beta::REQ-100"]["status"] == "fail"
+    assert by_key["ws-alpha::REQ-100"]["status"] != "fail"
+
+    # Even if beta emits task_finished(ok=True), failed phase blocks autoclose
+    multi.apply({"event": "task_finished", "workspace": "/tmp/ws-alpha", "item": "REQ-100", "ok": True}, now_ts=15.0)
+    multi.apply({"event": "task_finished", "workspace": "/tmp/ws-beta", "item": "REQ-100", "ok": True}, now_ts=16.0)
+    assert multi.autoclose_deadline is None
+    assert multi.should_autoclose(now_ts=100.0) is False
+
+    # Bare (workspace-less) task still upgrades cleanly when workspace is learned later
+    m2 = pm.MultiTaskCapsuleModel(env={})
+    m2.apply({"event": "task_started", "item": "REQ-200", "title": "Bare"})
+    m2.apply({"event": "phase_done", "workspace": "/tmp/ws-gamma", "item": "REQ-200", "phase": "model"})
+    assert len(m2.task_order) == 1
+    assert m2.task_meta[m2.task_order[0]]["workspace"] == "/tmp/ws-gamma"
+
+
+def test_capsule_qt_js_attr_escaping_contract():
+    """M5b hardening: HUB_HTML uses jsAttr() for inline JS string arguments (quotes/backslashes)."""
+    src = (REPO_ROOT / "pbi_capsule_qt.py").read_text(encoding="utf-8")
+    assert "function jsAttr(s)" in src
+    assert "onclick=\"bridge.selectTask('${kJs}')\"" in src
+    assert "onclick=\"handleCardClick(event, '${kJs}')\"" in src

@@ -29,12 +29,13 @@
 
 | 文件 | 职责 | 关键入口 |
 |---|---|---|
-| `pbi_workbench.py` | CLI 薄壳：命令解析/编排/PBIP 扫描/对账；文档读写与配置/事件/计划读取委托 `core/` | `init/refresh/new_item/context/validate_item/reconcile/run_task/ProgressBus/_execute_command/main` |
-| `core/` | L3 核心（M1~M4）：schema 常量、原子写、配置加载、事件原语、计划接口、证据采集与门禁、Agent 网关；**不 import 任何 UI 库** | `schema.SCHEMA_VERSION`、`fs.atomic_write/read_json`、`config.load_workspace_config`、`events.read_events/fold_events`、`plan.load_plan/validate_plan`、`evidence.collect_evidence/reconcile_row_counts`、`gates.evaluate_evidence_gate`、`gateway.AgentGateway/create_http_server` |
-| `pbi_progress_model.py` | UI 无关的共享状态与协议工具 | `CapsuleModel`、`PHASE_ORDER`、`control_id_for/prepare_control/iter_controls` |
-| `pbi_capsule.py` | macOS 胶囊渲染（PyObjC NSPanel + 继承 fd 管道） | `CapsuleController.tick_`、`handle_tree_click`、`build_ui/layout/rebuild` |
-| `pbi_capsule_win.py` | Windows 胶囊渲染（tkinter + JSONL spool，无 PyObjC/fd 继承） | `CapsuleWindow.tick`、`_on_row_click`、`--spool/--replay/--self-test` |
-| `tests/` | pytest 套件（原 93 例 + 新增基线/核心例） | `conftest.build_workspace`、`test_progress_model.py`、`baseline/test_cli_snapshots.py`、`test_core.py` |
+| `pbi_workbench.py` | CLI 薄壳：命令解析/编排/PBIP 扫描/对账/证据门禁/Agent 网关；文档读写与配置/事件/计划读取委托 `core/` | `init/refresh/new_item/context/validate_item/reconcile/run_task/evidence/gateway/capsule/ProgressBus/_execute_command/main` |
+| `core/` | L3 核心（M1~M5a）：schema 常量、原子写、配置加载、事件原语与统一解包、计划接口、证据采集与门禁、Agent 网关；**不 import 任何 UI 库** | `schema.SCHEMA_VERSION`、`fs.atomic_write/read_json`、`config.load_workspace_config`、`events.read_events/fold_events/unwrap_event/parse_sse_lines/extract_events_from_text/read_event_stream`、`plan.load_plan/validate_plan`、`evidence.collect_evidence/reconcile_row_counts`、`gates.evaluate_evidence_gate`、`gateway.AgentGateway/create_http_server` |
+| `pbi_progress_model.py` | UI 无关的共享状态、协议与 M5a/M5b 事件/多任务模型 | `CapsuleModel`、`MultiTaskCapsuleModel`、`GatewayEventFollower`、`load_replay_events`、`resolve_autoclose_seconds`、`PHASE_ORDER`、`control_id_for/prepare_control/iter_controls` |
+| `pbi_capsule_qt.py` | Windows/跨平台 Qt WebEngine 多任务胶囊 Hub（M5a `--follow`/`--replay`、M5b 同屏切换与 30s 自动关闭）；取代早期 `pbi_capsule.py`/`pbi_capsule_win.py` | `TaskSession`、`WorkbenchHubWindow`、`select_task`、`_drain_followers`、`_refresh_autoclose` |
+| `pbi_capsule_launcher.py` | 轻量独立回放启动器（通过 `load_replay_events` 打开 `task-events.json` 或 gateway 导出） | `main` |
+| `pbi_task_runtime.py` | 任务模式状态机（`real/simulation/repair`）、停止门禁与文件写锁 | `assert_model_write_allowed`、`model_writer_lock`、`delivery_manifest` |
+| `tests/` | pytest 套件（原测试 + 20 份 CLI golden + `test_core.py` + `test_m2/m3/m4/m5a/m5b.py`） | `conftest.build_workspace`、`test_progress_model.py`、`baseline/test_cli_snapshots.py`、`test_core.py` |
 | `SKILL.md` & `references/` | Agent 工作流规范（含度量组织与描述规范） | 路由入口 + 6 份参考文档 |
 | `.github/workflows/` | CI：pytest 矩阵 3.9(钉 ubuntu-22.04)/3.13/3.15 | — |
 

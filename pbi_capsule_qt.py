@@ -2482,6 +2482,16 @@ HUB_HTML = r"""<!DOCTYPE html>
       return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
     }
 
+    function jsAttr(s) {
+      return esc(
+        String(s ?? '')
+          .replace(/\\/g, '\\\\')
+          .replace(/'/g, "\\'")
+          .replace(/\r/g, '\\r')
+          .replace(/\n/g, '\\n')
+      );
+    }
+
     function ico(kind, cls = '') {
       const paths = {
         chev_up: '<path d="M4 10l4-4 4 4"/>',
@@ -2715,6 +2725,7 @@ HUB_HTML = r"""<!DOCTYPE html>
       const rowsHtml = live.map(s => {
         const key = 'cap::' + s.key;
         const kEsc = esc(s.key);
+        const kJs = jsAttr(s.key);
         const chkDone = s.checklist_done || 0;
         const chkTotal = s.checklist_total || 0;
         const stepFraction = chkTotal > 0 ? `${chkDone}/${chkTotal}` : `${Math.round(s.aqua.progress * 100)}%`;
@@ -2752,7 +2763,7 @@ HUB_HTML = r"""<!DOCTYPE html>
         const cxBadge = sysIco(cxIcoName, cxTone, `任务复杂度：${s.complexity_label || '完整流'}`, { sm: true, extraCls: `cx-dot ${cxCls}` });
 
         return `
-          <div class="gh-item${s.selected ? ' selected' : ''}" onclick="handleCardClick(event, '${kEsc}')">
+          <div class="gh-item${s.selected ? ' selected' : ''}" onclick="handleCardClick(event, '${kJs}')">
             <canvas class="aqua-canvas" data-aqua="${esc(key)}" style="inset:0;width:100%;height:100%;border-radius:14px;"></canvas>
             <div class="gh-r1">
               ${cxBadge}
@@ -2974,7 +2985,7 @@ HUB_HTML = r"""<!DOCTYPE html>
       return `
         <div class="glass-card${s.selected ? ' selected' : ''}" data-task-key="${k}">
           <div class="gc-top">
-            <div class="gc-info" style="cursor:pointer;" onclick="bridge.selectTask('${k}')">
+            <div class="gc-info" style="cursor:pointer;" onclick="bridge.selectTask('${jsAttr(s.key)}')">
               <div class="gc-title" aria-label="${esc(s.title)}">${esc(s.title)}</div>
               <div class="gc-meta">
                 <span class="g-chip">${esc(s.pbip_short)}</span>
@@ -3001,6 +3012,7 @@ HUB_HTML = r"""<!DOCTYPE html>
       if (isArch || !list || list.length <= 1) return '';
       const pills = list.map(s => {
         const k = esc(s.key);
+        const kJs = jsAttr(s.key);
         let icon = '○';
         let tone = 'pending';
         if (s.status === 'failed' || s.has_failed_phase) {
@@ -3013,7 +3025,7 @@ HUB_HTML = r"""<!DOCTYPE html>
           icon = '◐'; tone = 'run';
         }
         const label = s.title || s.item_id || s.key;
-        return `<button type="button" class="task-pill${s.selected ? ' active' : ''}" data-task-key="${k}" aria-label="${esc(label)}" onclick="bridge.selectTask('${k}')"><span class="tp-icon ${tone}">${icon}</span><span class="tp-label">${esc(label)}</span><span class="tp-time mono" data-timer="${k}">${esc(s.elapsed_str)}</span></button>`;
+        return `<button type="button" class="task-pill${s.selected ? ' active' : ''}" data-task-key="${k}" aria-label="${esc(label)}" onclick="bridge.selectTask('${kJs}')"><span class="tp-icon ${tone}">${icon}</span><span class="tp-label">${esc(label)}</span><span class="tp-time mono" data-timer="${k}">${esc(s.elapsed_str)}</span></button>`;
       }).join('');
       return `<div id="task-switcher" class="task-switcher">${pills}</div>`;
     }
@@ -4001,7 +4013,12 @@ class WorkbenchHubWindow(QWidget):
         changed = False
         for follower in list(self.followers):
             ws_default = str(follower.spec.get("workspace") or "")
-            for item_id, info in list(getattr(follower, "discovered_tasks", {}).items()):
+            discovered = (
+                follower.snapshot_discovered_tasks()
+                if hasattr(follower, "snapshot_discovered_tasks")
+                else dict(getattr(follower, "discovered_tasks", {}) or {})
+            )
+            for item_id, info in discovered.items():
                 ws = str((info or {}).get("workspace") or ws_default)
                 key = f"{Path(ws).name if ws else 'gateway'}::{item_id}"
                 if key not in self.sessions:
@@ -4028,14 +4045,28 @@ class WorkbenchHubWindow(QWidget):
         replay = payload.get("replay") or ""
         follow = payload.get("follow") or ""
         if follow:
-            follower = GatewayEventFollower(
-                follow,
-                workspace=workspace or None,
-                item=payload.get("item") or None,
+            follow_ws = workspace or None
+            follow_item = payload.get("item") or None
+            existing_follower = next(
+                (
+                    f for f in self.followers
+                    if not getattr(f, "finished", False)
+                    and f.spec.get("source") == str(follow).strip()
+                    and f.spec.get("workspace") == follow_ws
+                    and f.spec.get("item") == follow_item
+                ),
+                None,
             )
-            self.followers.append(follower)
-            follower.start()
+            if existing_follower is None:
+                follower = GatewayEventFollower(
+                    follow,
+                    workspace=follow_ws,
+                    item=follow_item,
+                )
+                self.followers.append(follower)
+                follower.start()
             self._drain_followers()
+            self._refresh_autoclose()
             self._push_state_to_web()
             return
         if replay and not spool:

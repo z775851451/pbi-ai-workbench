@@ -1459,6 +1459,7 @@ class GatewayEventFollower:
         timeout=10.0,
         use_sse=True,
         stdin_stream=None,
+        max_reconnects=3,
     ):
         self.spec = parse_follow_source(source, workspace=workspace, item=item)
         self.on_event = on_event
@@ -1466,17 +1467,26 @@ class GatewayEventFollower:
         self.timeout = float(timeout)
         self.use_sse = bool(use_sse)
         self._stdin_stream = stdin_stream
+        self.max_reconnects = max(0, int(max_reconnects))
 
         self.events = queue.Queue()
         self.discovered_tasks = {}  # item -> summary dict from /v1/tasks
+        self._lock = threading.Lock()
         self._cursor = 0
         self._cursors = {}  # item -> next_seq
         self._file_offset = 0
+        self._sse_buf = []
         self._stop = threading.Event()
         self._thread = None
         self._proc = None
+        self._active_resp = None
         self._done = False
         self.last_error = None
+
+    def snapshot_discovered_tasks(self):
+        """Return a thread-safe shallow snapshot of discovered gateway tasks."""
+        with self._lock:
+            return dict(self.discovered_tasks)
 
     @property
     def kind(self):
@@ -1548,8 +1558,9 @@ class GatewayEventFollower:
             task_info for task_info in (listing.get("tasks") or [])
             if isinstance(task_info, dict) and task_info.get("item")
         ]
-        for task_info in tasks_list:
-            self.discovered_tasks[task_info["item"]] = task_info
+        with self._lock:
+            for task_info in tasks_list:
+                self.discovered_tasks[task_info["item"]] = task_info
         emitted = []
         for task_info in tasks_list:
             item_id = task_info["item"]
@@ -1578,12 +1589,31 @@ class GatewayEventFollower:
                     emitted.append(norm)
         return emitted
 
+    def _read_json_events_safe(self, path):
+        """Read a JSON event file without resetting cursors on partial/corrupt writes."""
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+        except OSError:
+            return None
+        stripped = text.strip()
+        if not stripped:
+            return None
+        if stripped[0] in ("{", "["):
+            try:
+                doc = json.loads(stripped)
+            except ValueError:
+                return None
+            return read_event_stream(doc)
+        return extract_events_from_text(text)
+
     def _poll_file_once(self):
         target = self.spec["path"]
         if not target.is_file():
             return []
         if target.suffix.lower() == ".json":
-            all_events = read_event_stream(target)
+            all_events = self._read_json_events_safe(target)
+            if all_events is None:
+                return []
             if len(all_events) < self._cursor:
                 self._cursor = 0
             new_events = all_events[self._cursor:]
@@ -1603,6 +1633,7 @@ class GatewayEventFollower:
             fh.seek(0, os.SEEK_END)
             if fh.tell() < self._file_offset:
                 self._file_offset = 0
+                self._sse_buf = []
             fh.seek(self._file_offset)
             chunk = fh.read()
         end = chunk.rfind(b"\n") + 1
@@ -1611,14 +1642,34 @@ class GatewayEventFollower:
         self._file_offset += end
         text = chunk[:end].decode("utf-8-sig", errors="replace")
         emitted = []
-        for raw in extract_events_from_text(text):
-            norm = self._emit(
-                raw,
-                default_item=self.spec.get("item"),
-                default_workspace=self.spec.get("workspace"),
-            )
-            if norm is not None:
-                emitted.append(norm)
+        is_sse_file = target.suffix.lower() == ".sse"
+        for line in text.splitlines(keepends=True):
+            if is_sse_file or line.startswith(("id:", "event:", "data:", ":")) or (
+                self._sse_buf and not line.strip()
+            ):
+                self._sse_buf.append(line)
+                if not line.strip():
+                    for raw in parse_sse_lines(self._sse_buf):
+                        norm = self._emit(
+                            raw,
+                            default_item=self.spec.get("item"),
+                            default_workspace=self.spec.get("workspace"),
+                        )
+                        if norm is not None:
+                            emitted.append(norm)
+                    self._sse_buf = []
+                continue
+            chunk_line = line.strip()
+            if not chunk_line:
+                continue
+            for raw in extract_events_from_text(chunk_line):
+                norm = self._emit(
+                    raw,
+                    default_item=self.spec.get("item"),
+                    default_workspace=self.spec.get("workspace"),
+                )
+                if norm is not None:
+                    emitted.append(norm)
         return emitted
 
     def _poll_workspace_once(self):
@@ -1636,7 +1687,9 @@ class GatewayEventFollower:
             if not ev_file.is_file():
                 continue
             item_id = item_dir.name
-            all_events = read_event_stream(ev_file)
+            all_events = self._read_json_events_safe(ev_file)
+            if all_events is None:
+                continue
             since = self._cursors.get(item_id, 0)
             if len(all_events) < since:
                 since = 0
@@ -1694,6 +1747,30 @@ class GatewayEventFollower:
         self._done = True
         return emitted
 
+    def _close_proc(self, *, terminate=False, timeout=1.0):
+        proc = self._proc
+        self._proc = None
+        if proc is None:
+            return
+        try:
+            if terminate and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=timeout)
+            elif proc.poll() is None:
+                proc.wait(timeout=timeout)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+
     def poll_once(self):
         """Synchronously pull newly available events from the configured source."""
         kind = self.kind
@@ -1714,54 +1791,90 @@ class GatewayEventFollower:
                     self._proc = subprocess.Popen(
                         self.spec["command"],
                         stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
                         text=True,
                         encoding="utf-8",
                     )
-                return self._poll_stdio_stream(self._proc.stdout)
+                try:
+                    return self._poll_stdio_stream(self._proc.stdout)
+                finally:
+                    self._close_proc(terminate=self._stop.is_set())
         except (OSError, ValueError, urllib.error.URLError) as exc:
             self.last_error = str(exc)
         return []
 
     def _run_http_sse_stream(self):
-        url = _with_query_params(
-            self.spec["events_url"],
-            {"since": self._cursor, "stream": "1"},
-        )
-        req = urllib.request.Request(url, headers={"Accept": "text/event-stream"}, method="GET")
+        attempts = 0
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                frame_lines = []
-                for raw_bytes in resp:
-                    if self._stop.is_set():
+            while not self._stop.is_set():
+                url = _with_query_params(
+                    self.spec["events_url"],
+                    {"since": self._cursor, "stream": "1"},
+                )
+                req = urllib.request.Request(
+                    url, headers={"Accept": "text/event-stream"}, method="GET"
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                        with self._lock:
+                            self._active_resp = resp
+                        try:
+                            frame_lines = []
+                            for raw_bytes in resp:
+                                if self._stop.is_set():
+                                    break
+                                line = raw_bytes.decode("utf-8", errors="replace")
+                                frame_lines.append(line)
+                                if not line.strip():
+                                    for ev in parse_sse_lines(frame_lines):
+                                        norm = self._emit(
+                                            ev,
+                                            default_item=self.spec.get("item"),
+                                            default_workspace=self.spec.get("workspace"),
+                                        )
+                                        if norm is not None:
+                                            seq = norm.get("seq")
+                                            if isinstance(seq, int):
+                                                self._cursor = max(self._cursor, seq + 1)
+                                            else:
+                                                self._cursor += 1
+                                            if norm.get("event") == "task_finished":
+                                                self._done = True
+                                    frame_lines = []
+                            if frame_lines:
+                                for ev in parse_sse_lines(frame_lines):
+                                    norm = self._emit(
+                                        ev,
+                                        default_item=self.spec.get("item"),
+                                        default_workspace=self.spec.get("workspace"),
+                                    )
+                                    if norm is not None:
+                                        seq = norm.get("seq")
+                                        if isinstance(seq, int):
+                                            self._cursor = max(self._cursor, seq + 1)
+                                        else:
+                                            self._cursor += 1
+                                        if norm.get("event") == "task_finished":
+                                            self._done = True
+                        finally:
+                            with self._lock:
+                                if self._active_resp is resp:
+                                    self._active_resp = None
+                    # Clean server-closed EOF: stream finished normally.
+                    break
+                except urllib.error.HTTPError as exc:
+                    self.last_error = str(exc)
+                    if 400 <= getattr(exc, "code", 0) < 500:
                         break
-                    line = raw_bytes.decode("utf-8", errors="replace")
-                    frame_lines.append(line)
-                    if not line.strip():
-                        for ev in parse_sse_lines(frame_lines):
-                            norm = self._emit(
-                                ev,
-                                default_item=self.spec.get("item"),
-                                default_workspace=self.spec.get("workspace"),
-                            )
-                            if norm is not None:
-                                seq = norm.get("seq")
-                                if isinstance(seq, int):
-                                    self._cursor = max(self._cursor, seq + 1)
-                                else:
-                                    self._cursor += 1
-                                if norm.get("event") == "task_finished":
-                                    self._done = True
-                        frame_lines = []
-                if frame_lines:
-                    for ev in parse_sse_lines(frame_lines):
-                        self._emit(
-                            ev,
-                            default_item=self.spec.get("item"),
-                            default_workspace=self.spec.get("workspace"),
-                        )
-        except (OSError, ValueError, urllib.error.URLError) as exc:
-            self.last_error = str(exc)
+                    attempts += 1
+                except (OSError, ValueError, urllib.error.URLError) as exc:
+                    self.last_error = str(exc)
+                    attempts += 1
+
+                if self._done or self._stop.is_set() or attempts > self.max_reconnects:
+                    break
+                backoff = min(2.0, self.poll_interval * (2 ** (attempts - 1)))
+                self._stop.wait(backoff)
         finally:
             self._done = True
 
@@ -1791,14 +1904,17 @@ class GatewayEventFollower:
         return self
 
     def stop(self, timeout=2.0):
-        """Stop background follower and release any child process cleanly."""
+        """Stop background follower and release any child process or open socket cleanly."""
         self._stop.set()
-        if self._proc is not None:
+        with self._lock:
+            resp = self._active_resp
+            self._active_resp = None
+        if resp is not None:
             try:
-                if self._proc.poll() is None:
-                    self._proc.terminate()
+                resp.close()
             except OSError:
                 pass
+        self._close_proc(terminate=True, timeout=min(1.0, float(timeout)))
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=timeout)
 
@@ -1912,10 +2028,19 @@ class MultiTaskCapsuleModel:
         return None
 
     def _ensure_task(self, key, *, item_id="", workspace="", task_id="", title=""):
-        existing = self._find_key(key)
+        existing = key if key in self.tasks else None
         if existing is None and item_id:
-            # Reuse an existing single-item key if workspace was learned later
-            existing = self._find_key(item_id)
+            # Reuse an existing bare (workspace-less) task if workspace was learned later;
+            # never merge distinct workspaces that happen to share an item_id.
+            for cand_key in self.task_order:
+                meta = self.task_meta.get(cand_key) or {}
+                model = self.tasks[cand_key]
+                if item_id not in (model.item_id, meta.get("item")):
+                    continue
+                cand_ws = str(meta.get("workspace") or "")
+                if not cand_ws or (workspace and cand_ws == workspace) or not workspace:
+                    existing = cand_key
+                    break
         if existing is not None:
             meta = self.task_meta.setdefault(existing, {})
             if workspace and not meta.get("workspace"):
@@ -1997,7 +2122,12 @@ class MultiTaskCapsuleModel:
             self.autoclose_deadline = None
             return
         all_succeeded = all(
-            self.tasks[k].finished and self.tasks[k].ok is True
+            self.tasks[k].finished
+            and self.tasks[k].ok is True
+            and not any(
+                entry.get("state") == "fail"
+                for entry in self.tasks[k].phases.values()
+            )
             for k in self.task_order
         )
         if all_succeeded:
@@ -2051,9 +2181,14 @@ class MultiTaskCapsuleModel:
         count = 0
         try:
             while time.monotonic() < deadline:
-                if follower.discovered_tasks:
+                discovered = (
+                    follower.snapshot_discovered_tasks()
+                    if hasattr(follower, "snapshot_discovered_tasks")
+                    else dict(getattr(follower, "discovered_tasks", {}) or {})
+                )
+                if discovered:
                     self.register_gateway_tasks(
-                        list(follower.discovered_tasks.values()),
+                        list(discovered.values()),
                         workspace=follower.spec.get("workspace"),
                     )
                 for ev in follower.drain():

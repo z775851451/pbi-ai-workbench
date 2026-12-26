@@ -342,3 +342,107 @@ def test_capsule_cli_follow_no_ui_and_enveloped_event_file(tmp_path):
     res = pbi._capsule_live_command(SimpleNamespace(workspace=ws, item="REC-508", event_file=ev_file))
     assert res["ok"] is True
     assert res["events_written"] == 1
+
+
+def test_follower_partial_json_does_not_replay_and_split_sse_preserves_headers(tmp_path):
+    """M5a hardening: corrupt mid-write JSON preserves cursor; split SSE frames keep id/event."""
+    # 1) Mid-write corrupt JSON must NOT reset cursor or replay earlier events
+    ev_json = tmp_path / "task-events.json"
+    ev_json.write_text(json.dumps({
+        "events": [{"event": "task_started", "item": "REC-520", "title": "Safe"}],
+    }), encoding="utf-8")
+    f_json = pm.GatewayEventFollower(ev_json)
+    first = f_json.poll_once()
+    assert [e["event"] for e in first] == ["task_started"]
+
+    # Simulate partial/corrupt write
+    ev_json.write_text('{"events": [{"event": "task_started"', encoding="utf-8")
+    assert f_json.poll_once() == []
+
+    # File recovers with a second event -> only the new event should be emitted
+    ev_json.write_text(json.dumps({
+        "events": [
+            {"event": "task_started", "item": "REC-520", "title": "Safe"},
+            {"event": "task_finished", "item": "REC-520", "ok": True},
+        ],
+    }), encoding="utf-8")
+    second = f_json.poll_once()
+    assert [e["event"] for e in second] == ["task_finished"]
+
+    # 2) Incremental .sse file split mid-frame preserves id & event header
+    sse_file = tmp_path / "live.sse"
+    sse_file.write_text("id: 42\nevent: phase_done\n", encoding="utf-8")
+    f_sse = pm.GatewayEventFollower(sse_file, item="REC-521")
+    assert f_sse.poll_once() == []
+    with sse_file.open("a", encoding="utf-8") as fh:
+        fh.write('data: {"phase": "model"}\n\n')
+    sse_batch = f_sse.poll_once()
+    assert len(sse_batch) == 1
+    assert sse_batch[0]["event"] == "phase_done"
+    assert sse_batch[0]["seq"] == 42
+
+
+def test_follower_stdio_cmd_reaps_subprocess_and_sse_reconnects(tmp_path, monkeypatch):
+    """M5a hardening: stdio_cmd reaps child cleanly; SSE reconnects with cursor on transient error."""
+    # 1) stdio_cmd subprocess finishes and is cleanly reaped
+    emitter = tmp_path / "emit_events.py"
+    emitter.write_text(
+        'import json\n'
+        'print(json.dumps({"event": "task_started", "item": "REC-522"}))\n'
+        'print(json.dumps({"event": "task_finished", "item": "REC-522", "ok": True}))\n',
+        encoding="utf-8",
+    )
+    follower = pm.GatewayEventFollower(f'stdio:"{sys.executable}" "{emitter}"')
+    model = pm.CapsuleModel()
+    count = follower.follow_into_model(model, timeout=5.0)
+    assert count == 2
+    assert model.finished is True and model.item_id == "REC-522"
+    assert follower._proc is None
+
+    # 2) HTTP SSE reconnects once on transient URLError and resumes from updated cursor
+    seen_urls = []
+
+    class _FakeResp:
+        def __init__(self, chunks, fail_after=False):
+            self._chunks = list(chunks)
+            self._fail_after = fail_after
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def __iter__(self):
+            for chunk in self._chunks:
+                yield chunk.encode("utf-8")
+            if self._fail_after:
+                raise OSError("transient disconnect")
+
+        def close(self):
+            return None
+
+    def _fake_urlopen(req, timeout=10.0):
+        seen_urls.append(req.full_url)
+        if len(seen_urls) == 1:
+            return _FakeResp(
+                ['id: 0\n', 'event: task_started\n', 'data: {"event":"task_started","item":"REC-523"}\n', '\n'],
+                fail_after=True,
+            )
+        return _FakeResp(
+            ['id: 1\n', 'event: task_finished\n', 'data: {"event":"task_finished","item":"REC-523","ok":true}\n', '\n'],
+            fail_after=False,
+        )
+
+    monkeypatch.setattr(pm.urllib.request, "urlopen", _fake_urlopen)
+    sse_follower = pm.GatewayEventFollower(
+        "http://127.0.0.1:8765/v1/tasks/REC-523/events?workspace=/ws",
+        poll_interval=0.05,
+        max_reconnects=2,
+    )
+    m2 = pm.CapsuleModel()
+    assert sse_follower.follow_into_model(m2, timeout=5.0) == 2
+    assert m2.finished is True and m2.ok is True
+    assert len(seen_urls) == 2
+    assert "since=0" in seen_urls[0]
+    assert "since=1" in seen_urls[1]
