@@ -471,3 +471,81 @@ def test_capsule_model_renders_m3_gate_failure_without_cycles():
     assert len(ids) == len(set(ids)), "rows must not contain duplicate IDs or cycles"
     assert "phase:gate" in ids
     assert any("missing_evidence" in row_id for row_id in ids)
+
+
+def test_gate_blocks_path_traversal_missing_sha_and_forged_summary(tmp_path):
+    """M3 hardening: reject traversal kinds, stripped manifest sha256, and forged summaries."""
+    ws_file = tmp_path / "outside.json"
+    ws_file.write_text(json.dumps({"status": "ok"}), encoding="utf-8")
+
+    folder = tmp_path / "item"
+    folder.mkdir()
+    core_evidence.collect_evidence(
+        folder,
+        "REC-399",
+        query_results=[{"name": "Q1", "status": "ok", "rows": [{"a": 1}]}],
+        refresh_result={"discovered": 1, "scanned": 1, "reused": 0, "processed": 1, "removed": 0},
+        row_counts=[{"table": "Sales", "source_rows": 10, "model_rows": 10}],
+    )
+
+    # 1) Path traversal in required_kinds must fail cleanly without reading outside files
+    trav = core_gates.evaluate_evidence_gate(
+        folder, item="REC-399", required_kinds=["../../outside"], persist=False,
+    )
+    assert trav["passed"] is False
+    assert any("invalid evidence kind" in r for r in trav["reasons"])
+
+    # 2) Stripping sha256 from manifest must NOT bypass integrity check
+    manifest_path = folder / "evidence" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["artifacts"]["row_count_reconcile"]["sha256"] = None
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    no_sha = core_gates.evaluate_evidence_gate(folder, item="REC-399", persist=False)
+    assert no_sha["passed"] is False
+    assert any("lacks sha256" in r for r in no_sha["reasons"])
+
+    # 3) Forged top-level status=pass with failing table entry must be caught
+    rc_path = folder / "evidence" / "row-count-reconcile.json"
+    forged_rc = {
+        "schema": core_evidence.ROW_COUNT_SCHEMA,
+        "status": "pass",
+        "summary": {"total_tables": 1, "passed_tables": 1, "failed_tables": 0, "error_tables": 0},
+        "tables": [{"table": "Sales", "status": "fail", "reason": "forged mismatch"}],
+    }
+    rc_path.write_text(json.dumps(forged_rc), encoding="utf-8")
+    manifest["artifacts"]["row_count_reconcile"]["sha256"] = core_evidence.sha256_file(rc_path)
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    forged = core_gates.evaluate_evidence_gate(folder, item="REC-399", persist=False)
+    assert forged["passed"] is False
+    assert any("forged mismatch" in r for r in forged["reasons"])
+
+
+def test_evidence_handles_bool_nan_invalid_counters_and_empty_csv(tmp_path):
+    """M3 hardening: defensive parsing for bool/nan row_count, non-dict counters, empty CSV, bad regex."""
+    empty_csv = write_csv(tmp_path / "empty_queries.csv", [["ColA", "ColB"]])
+    q_doc = core_evidence.build_query_results_evidence(
+        item="REC-398",
+        extra_queries=empty_csv,
+    )
+    assert q_doc["queries"][0]["status"] == "empty"
+    assert q_doc["queries"][0]["columns"] == ["ColA", "ColB"]
+
+    q_weird = core_evidence.build_query_results_evidence(
+        item="REC-398",
+        extra_queries=[
+            {"name": "bool_rc", "status": "ok", "row_count": True},
+            {"name": "nan_rc", "status": "ok", "row_count": float("nan")},
+            {"name": "str_rc", "status": "ok", "row_count": "1,250"},
+        ],
+    )
+    assert [q["row_count"] for q in q_weird["queries"]] == [0, 0, 1250]
+
+    r_doc = core_evidence.build_refresh_log_evidence(
+        item="REC-398",
+        extra_logs=[{"target": "Sales", "status": "ok", "counters": "not-a-dict"}],
+    )
+    assert r_doc["status"] == "ok"
+    assert "counters" not in r_doc["entries"][0]
+
+    with pytest.raises(ValueError, match="Invalid redaction regex"):
+        core_evidence.redact_payload({"a": "b"}, ["[unclosed"])

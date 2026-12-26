@@ -13,6 +13,7 @@ Pure stdlib + L3 core; never imports UI libraries.
 """
 from datetime import datetime, timezone
 from pathlib import Path
+import re
 
 from .evidence import (
     EVIDENCE_DIR_NAME,
@@ -27,10 +28,24 @@ from .schema import SCHEMA_VERSION
 
 GATE_REPORT_SCHEMA = "pbi-workbench.gate.report/v1"
 DEFAULT_REQUIRED_EVIDENCE = EVIDENCE_KINDS
+_SAFE_KIND_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
 def _now():
     return datetime.now(timezone.utc).isoformat()
+
+
+def _safe_int(value, default=0):
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_safe_evidence_kind(kind):
+    return isinstance(kind, str) and bool(_SAFE_KIND_RE.fullmatch(kind))
 
 
 def _resolve_required_kinds(required_kinds=None, config=None):
@@ -48,49 +63,59 @@ def _validate_kind_document(kind, doc):
         return False, "%s evidence is not a JSON object" % kind
     status = doc.get("status")
     if kind == "query_results":
-        total = int(doc.get("total_queries") or 0)
-        if status == "missing" or total < 1:
+        queries = doc.get("queries")
+        if not isinstance(queries, list):
+            queries = []
+        total = _safe_int(doc.get("total_queries"), len(queries))
+        if status == "missing" or total < 1 or len(queries) < 1:
             return False, "query_results evidence has no query records"
-        if status != "ok":
-            failed_names = [
-                q.get("name", "unknown")
-                for q in (doc.get("queries") or [])
-                if isinstance(q, dict) and q.get("status") not in ("ok", "pass")
-            ]
-            suffix = " (%s)" % ", ".join(failed_names) if failed_names else ""
+        bad_queries = [
+            q.get("name", "unknown") if isinstance(q, dict) else "invalid_entry"
+            for q in queries
+            if not isinstance(q, dict) or q.get("status") not in ("ok", "pass")
+        ]
+        if status != "ok" or bad_queries:
+            suffix = " (%s)" % ", ".join(str(n) for n in bad_queries) if bad_queries else ""
             return False, "query_results status is %s%s" % (status, suffix)
         return True, None
 
     if kind == "refresh_log":
-        summary = doc.get("summary") or {}
-        total = int(summary.get("total") or 0)
-        failed = int(summary.get("failed") or 0)
-        if status == "missing" or total < 1:
+        summary = doc.get("summary") if isinstance(doc.get("summary"), dict) else {}
+        entries = doc.get("entries")
+        if not isinstance(entries, list):
+            entries = []
+        total = _safe_int(summary.get("total"), len(entries))
+        failed = _safe_int(summary.get("failed"), 0)
+        if status == "missing" or total < 1 or len(entries) < 1:
             return False, "refresh_log evidence has no refresh entries"
-        if status != "ok" or failed > 0:
-            failed_targets = [
-                e.get("target", "unknown")
-                for e in (doc.get("entries") or [])
-                if isinstance(e, dict) and e.get("status") != "ok"
-            ]
-            suffix = " (%s)" % ", ".join(failed_targets) if failed_targets else ""
+        failed_targets = [
+            e.get("target", "unknown") if isinstance(e, dict) else "invalid_entry"
+            for e in entries
+            if not isinstance(e, dict) or e.get("status") != "ok"
+        ]
+        if status != "ok" or failed > 0 or failed_targets:
+            suffix = " (%s)" % ", ".join(str(t) for t in failed_targets) if failed_targets else ""
             return False, "refresh_log reported failure%s" % suffix
         return True, None
 
     if kind == "row_count_reconcile":
-        summary = doc.get("summary") or {}
-        total = int(summary.get("total_tables") or 0)
-        failed = int(summary.get("failed_tables") or 0)
-        errors = int(summary.get("error_tables") or 0)
-        if status == "missing" or total < 1:
+        summary = doc.get("summary") if isinstance(doc.get("summary"), dict) else {}
+        tables = doc.get("tables")
+        if not isinstance(tables, list):
+            tables = []
+        total = _safe_int(summary.get("total_tables"), len(tables))
+        failed = _safe_int(summary.get("failed_tables"), 0)
+        errors = _safe_int(summary.get("error_tables"), 0)
+        if status == "missing" or total < 1 or len(tables) < 1:
             return False, "row_count_reconcile evidence has no table records"
-        if status != "pass" or failed > 0 or errors > 0:
-            bad = [
-                t.get("reason") or ("%s (%s)" % (t.get("table", "?"), t.get("status")))
-                for t in (doc.get("tables") or [])
-                if isinstance(t, dict) and t.get("status") != "pass"
-            ]
-            detail = "; ".join(bad) if bad else ("status=%s" % status)
+        bad = [
+            (t.get("reason") or ("%s (%s)" % (t.get("table", "?"), t.get("status"))))
+            if isinstance(t, dict) else "invalid_table_entry"
+            for t in tables
+            if not isinstance(t, dict) or t.get("status") != "pass"
+        ]
+        if status != "pass" or failed > 0 or errors > 0 or bad:
+            detail = "; ".join(str(b) for b in bad) if bad else ("status=%s" % status)
             return False, "row_count_reconcile failed: %s" % detail
         return True, None
 
@@ -166,12 +191,41 @@ def evaluate_evidence_gate(
                 if (ev_dir / EVIDENCE_FILES[known]).is_file():
                     kinds_to_check.append(known)
 
+        ev_dir_resolved = ev_dir.resolve()
         for kind in kinds_to_check:
             check_id = "evidence:%s" % kind
+            is_required = kind in req_kinds
+            if not _is_safe_evidence_kind(kind):
+                reason = "invalid evidence kind name: %r" % (kind,)
+                failed_checks.append(check_id)
+                reasons.append(reason)
+                checks.append({
+                    "id": check_id,
+                    "kind": str(kind),
+                    "passed": False,
+                    "status": "fail",
+                    "reason": reason,
+                })
+                continue
+
             filename = EVIDENCE_FILES.get(kind, "%s.json" % kind)
             file_path = ev_dir / filename
+            try:
+                file_path.resolve().relative_to(ev_dir_resolved)
+            except ValueError:
+                reason = "evidence path escapes evidence directory for %s" % kind
+                failed_checks.append(check_id)
+                reasons.append(reason)
+                checks.append({
+                    "id": check_id,
+                    "kind": kind,
+                    "passed": False,
+                    "status": "fail",
+                    "reason": reason,
+                })
+                continue
+
             meta = artifacts.get(kind) if isinstance(artifacts, dict) else None
-            is_required = kind in req_kinds
 
             if not file_path.is_file():
                 if is_required:
@@ -188,9 +242,21 @@ def evaluate_evidence_gate(
                     })
                 continue
 
-            # Integrity check against manifest digest when recorded
+            # Integrity check against manifest digest (mandatory for known/recorded artifacts)
             expected_sha = meta.get("sha256") if isinstance(meta, dict) else None
             actual_sha = sha256_file(file_path)
+            if kind in EVIDENCE_KINDS and (not isinstance(expected_sha, str) or not expected_sha.strip()):
+                reason = "evidence integrity metadata missing for %s (manifest lacks sha256)" % kind
+                failed_checks.append(check_id)
+                reasons.append(reason)
+                checks.append({
+                    "id": check_id,
+                    "kind": kind,
+                    "passed": False,
+                    "status": "fail",
+                    "reason": reason,
+                })
+                continue
             if expected_sha and actual_sha != expected_sha:
                 reason = "evidence integrity mismatch for %s (manifest sha256 differs from disk)" % kind
                 failed_checks.append(check_id)

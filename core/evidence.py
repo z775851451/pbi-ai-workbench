@@ -72,7 +72,10 @@ def redact_payload(data, patterns=None):
         if raw.lower().startswith("key:"):
             key_names.add(raw[4:].strip().casefold())
         else:
-            regexes.append(re.compile(raw))
+            try:
+                regexes.append(re.compile(raw))
+            except re.error as exc:
+                raise ValueError("Invalid redaction regex %r: %s" % (raw, exc)) from exc
 
     def _walk(value):
         if isinstance(value, dict):
@@ -320,8 +323,10 @@ def _load_extra_queries(extra_queries):
             raise FileNotFoundError("Query results file not found: %s" % path)
         if path.suffix.lower() == ".csv":
             with path.open("r", encoding="utf-8-sig", newline="") as stream:
-                rows = list(csv.DictReader(stream))
-            columns = list(rows[0].keys()) if rows else []
+                reader = csv.DictReader(stream)
+                rows = list(reader)
+                fieldnames = list(reader.fieldnames or [])
+            columns = list(rows[0].keys()) if rows else fieldnames
             return [{
                 "source": "external_csv",
                 "name": path.name,
@@ -380,11 +385,12 @@ def _normalize_query_entries(data, *, default_source="external", artifact_path=N
                 status = "ok"
         else:
             status = str(raw_status).lower()
+        parsed_row_count, _rc_err = _parse_non_negative_int(row_count, "row_count")
         entry = {
             "source": str(raw.get("source") or default_source),
             "name": str(raw.get("name") or ("query_%d" % (index + 1))),
             "status": status,
-            "row_count": int(row_count) if isinstance(row_count, (int, float)) else 0,
+            "row_count": parsed_row_count if parsed_row_count is not None else 0,
             "columns": columns,
             "sample_rows": sample,
             "warnings": list(raw.get("warnings") or []),
@@ -542,7 +548,7 @@ def _normalize_refresh_entries(data, *, default_source="dataset_refresh"):
         }
         if raw.get("rows_loaded") is not None:
             entry["rows_loaded"] = raw["rows_loaded"]
-        if raw.get("counters"):
+        if isinstance(raw.get("counters"), dict) and raw.get("counters"):
             entry["counters"] = dict(raw["counters"])
         entries.append(entry)
     return entries
